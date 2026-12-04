@@ -1,0 +1,104 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run Project Setup",
+      "type": "node",
+      "request": "launch",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "windows": {
+        "runtimeExecutable": "${workspaceFolder}/.vscode/pdm_setup_project.bat"
+      },
+      "linux": {
+        "runtimeExecutable": "/bin/bash",
+        "args": ["${workspaceFolder}/.vscode/pdm_setup_project.sh"]
+      },
+      "osx": {
+        "runtimeExecutable": "/bin/bash",
+        "args": ["${workspaceFolder}/.vscode/pdm_setup_project.sh"]
+      }
+    },
+    {
+      "name": "Build Blendkit Client",
+      "type": "debugpy",
+      "request": "launch",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "program": "${workspaceFolder}/dev.py",
+      "args": ["client"],
+      "windows": { "python": "${workspaceFolder}/.venv/Scripts/python.exe" },
+      "linux": { "python": "${workspaceFolder}/.venv/bin/python" },
+      "osx": { "python": "${workspaceFolder}/.venv/bin/python" }
+    },
+    {
+      "name": "Register Dev Package (hardlink)",
+      "type": "debugpy",
+      "request": "launch",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "program": "${workspaceFolder}/dev.py",
+      "args": ["register"],
+      "windows": { "python": "${workspaceFolder}/.venv/Scripts/python.exe" },
+      "linux": { "python": "${workspaceFolder}/.venv/bin/python" },
+      "osx": { "python": "${workspaceFolder}/.venv/bin/python" }
+    },
+    {
+      "name": "Unregister Dev Package (remove hardlink)",
+      "type": "debugpy",
+      "request": "launch",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "program": "${workspaceFolder}/dev.py",
+      "args": ["unregister"],
+      "windows": { "python": "${workspaceFolder}/.venv/Scripts/python.exe" },
+      "linux": { "python": "${workspaceFolder}/.venv/bin/python" },
+      "osx": { "python": "${workspaceFolder}/.venv/bin/python" }
+    },
+    {
+      "name": "Run Houdini 22 (live source)",
+      "type": "node",
+      "request": "launch",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "windows": { "runtimeExecutable": "C:\\Program Files\\Side Effects Software\\Houdini 22.0.466\\bin\\houdinifx.exe", "env": {
+        "HOUDINI_PATH": "${workspaceFolder}/houdini;${env:HOUDINI_PATH};&",
+        "BLENDKIT_DEBUG": "1", "BLENDKIT_DEV": "1"
+      } },
+      "linux": { "runtimeExecutable": "${input:houdiniExecutable}", "env": {
+        "HOUDINI_PATH": "${workspaceFolder}/houdini:${env:HOUDINI_PATH}:&",
+        "BLENDKIT_DEBUG": "1", "BLENDKIT_DEV": "1"
+      } },
+      "osx": { "runtimeExecutable": "${input:houdiniExecutable}", "env": {
+        "HOUDINI_PATH": "${workspaceFolder}/houdini:${env:HOUDINI_PATH}:&",
+        "BLENDKIT_DEBUG": "1", "BLENDKIT_DEV": "1"
+      } }
+    },
+    {
+      "name": "Test Houdini integration (hython)",
+      "type": "node",
+      "request": "launch",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "runtimeExecutable": "${input:hythonExecutable}",
+      "args": ["-m", "unittest", "discover", "-s", "tests", "-p", "test_houdini.py"],
+      "windows": { "env": { "HOUDINI_PATH": "${workspaceFolder}/houdini;${env:HOUDINI_PATH};&" } },
+      "linux": { "env": { "HOUDINI_PATH": "${workspaceFolder}/houdini:${env:HOUDINI_PATH}:&" } },
+      "osx": { "env": { "HOUDINI_PATH": "${workspaceFolder}/houdini:${env:HOUDINI_PATH}:&" } }
+    }
+  ],
+  "inputs": [
+    {
+      "id": "houdiniExecutable",
+      "type": "promptString",
+      "description": "Path to the Houdini executable",
+      "default": "C:\\Program Files\\Side Effects Software\\Houdini 22.0.466\\bin\\houdinifx.exe"
+    },
+    {
+      "id": "hythonExecutable",
+      "type": "promptString",
+      "description": "Path to the Houdini hython executable",
+      "default": "C:\\Program Files\\Side Effects Software\\Houdini 22.0.466\\bin\\hython.exe"
+    }
+  ]
+}

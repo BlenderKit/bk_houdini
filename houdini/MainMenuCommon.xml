@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mainMenu>
+  <menuBar>
+    <subMenu id="blendkit_menu">
+      <label>Blendkit</label>
+      <scriptItem id="h.blendkit_browser">
+        <label>Open Asset Browser</label>
+        <scriptCode><![CDATA[import bk_houdini.browser
+bk_houdini.browser.open_browser()]]></scriptCode>
+      </scriptItem>
+      <scriptItem id="h.blendkit_settings">
+        <label>Settings...</label>
+        <scriptCode><![CDATA[import bk_houdini.settings
+bk_houdini.settings.open_settings()]]></scriptCode>
+      </scriptItem>
+      <scriptItem id="h.blendkit_import_usd">
+        <label>Import Blendkit USD...</label>
+        <scriptCode><![CDATA[import bk_houdini.import_usd
+bk_houdini.import_usd.choose_and_import()]]></scriptCode>
+      </scriptItem>
+    </subMenu>
+  </menuBar>
+</mainMenu>

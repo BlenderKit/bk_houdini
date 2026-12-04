@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<pythonPanelDocument>
+  <interface name="blendkit_browser" label="Blendkit" icon="MISC_python" showNetworkNavigationBar="false">
+    <script><![CDATA[
+from bk_houdini.browser import Browser
+
+def onCreateInterface():
+    kwargs["paneTab"].setLabel("Blendkit")
+    return Browser()
+]]></script>
+    <includeInPaneTabMenu menu_position="600" create_separator="false"/>
+  </interface>
+</pythonPanelDocument>

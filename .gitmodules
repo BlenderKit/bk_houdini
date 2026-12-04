@@ -1,0 +1,8 @@
+[submodule "houdini/scripts/python/bk_houdini/bk_proxor"]
+	path = houdini/scripts/python/bk_houdini/bk_proxor
+	url = https://github.com/BlenderKit/bk_proxor.git
+	branch = main
+[submodule "bk_client"]
+	path = bk_client
+	url = https://github.com/BlenderKit/bk_client.git
+	branch = main

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<shelfDocument>
+  <toolshelf name="blendkit" label="Blendkit">
+    <memberTool name="blendkit_import_usd"/>
+  </toolshelf>
+  <tool name="blendkit_import_usd" label="Import Blendkit USD" icon="LOP_reference">
+    <script scriptType="python"><![CDATA[import bk_houdini.import_usd
+bk_houdini.import_usd.choose_and_import()]]></script>
+  </tool>
+</shelfDocument>

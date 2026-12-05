@@ -221,3 +221,5 @@ Houdini Python. Use a disposable scene for
 testing; importing changes the current Solaris network.
 Run `pdm run python -m unittest discover -s tests -p test_dev.py` for the
 package tooling tests, and `pdm run ruff check .` for linting.
+
+*trg

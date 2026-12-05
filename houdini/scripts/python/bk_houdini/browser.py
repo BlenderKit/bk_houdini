@@ -2,12 +2,13 @@
 
 import math
 import os
+import re
 import uuid
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import hou
-from qtpy.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from qtpy.QtCore import QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from qtpy.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from qtpy.QtWidgets import (
     QApplication,
@@ -25,11 +26,15 @@ from qtpy.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from . import client, settings
+from . import auth, client, settings
 
 ICONS = Path(__file__).parent / "data" / "icons"
 VERIFY_ICONS = {
@@ -40,6 +45,64 @@ VERIFY_ICONS = {
     "rejected": "vs_rejected.png",
     "deleted": "vs_deleted.png",
 }
+ASSET_TYPES = (
+    ("Models", "model"),
+    ("Materials", "material"),
+    ("Scenes", "scene"),
+    ("HDRIs", "hdr"),
+)
+CLIPBOARD_TYPES = ("model", "material", "scene", "hdr")
+WORK_HOURS = {
+    "model": (0, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50, 100, 150, 200, 250),
+    "scene": (0, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50, 100, 150, 200, 250),
+    "hdr": (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+    "material": (0, 0.2, 0.5, 1, 2, 3, 4, 5),
+}
+
+
+def parse_clipboard(text):
+    """(asset type, query) from the website's "asset_base_id:... asset_type:..." text."""
+    text = str(text or "").strip()
+    if not text.startswith("asset_base_id:"):
+        return None
+    index = text.find("asset_type:")
+    if index == -1:
+        return None
+    words = text[index + len("asset_type:") :].split()
+    kind = words[0].lower() if words else ""
+    kind = "hdr" if kind.startswith("hdr") else kind
+    if kind not in CLIPBOARD_TYPES:
+        return None
+    query = text[:index].strip()
+    if not re.fullmatch(r"asset_base_id:[0-9A-Za-z-]+", query):
+        return None
+    return kind, query
+
+
+def asset_categories(categories, asset_type):
+    """(label, slug) pairs below the top category of ``asset_type``, two levels deep."""
+    root = next(
+        (
+            category
+            for category in categories or []
+            if isinstance(category, dict) and category.get("slug") == asset_type
+        ),
+        None,
+    )
+    pairs = []
+    for child in (root or {}).get("children") or []:
+        if not isinstance(child, dict) or not child.get("slug"):
+            continue
+        pairs.append((str(child.get("name") or child["slug"]), child["slug"]))
+        for grandchild in child.get("children") or []:
+            if isinstance(grandchild, dict) and grandchild.get("slug"):
+                name = str(grandchild.get("name") or grandchild["slug"])
+                pairs.append(("    " + name, grandchild["slug"]))
+    return pairs
+
+
+BADGE_SIZE = 20
+"""Size of the badges drawn on thumbnails (price, lock, verification, bookmark)."""
 
 
 def thumbnail_icon(asset, path, size):
@@ -191,6 +254,7 @@ class AssetDetailDialog(QDialog):
                 )
                 self.fields[label] = widget
                 content.addWidget(widget)
+        self._add_account_section(content)
         content.addStretch()
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
@@ -226,6 +290,130 @@ class AssetDetailDialog(QDialog):
         )
         self.resize(520, height)
 
+    def _add_account_section(self, content):
+        self.account = auth.account()
+        self.asset_id = str(self.asset.get("id") or "")
+        self.base_id = str(self.asset.get("assetBaseId") or "")
+        self.updating = False
+        box = QWidget()
+        layout = QFormLayout(box)
+        layout.setContentsMargins(0, 8, 0, 0)
+        if not self.account.logged_in:
+            login = QPushButton("Log in to rate, bookmark and comment")
+            login.clicked.connect(lambda: self.account.login())
+            layout.addRow(login)
+        else:
+            self.quality = QComboBox()
+            self.quality.addItem("Not rated", 0)
+            for stars in range(1, 11):
+                self.quality.addItem("\u2605" * stars, stars)
+            self.quality.currentIndexChanged.connect(self._send_quality)
+            layout.addRow("Your quality rating", self.quality)
+            self.work_hours = QComboBox()
+            self.work_hours.addItem("Not rated", 0)
+            for hours in WORK_HOURS.get(str(self.asset.get("assetType")), ())[1:]:
+                self.work_hours.addItem(f"{hours:g} h", hours)
+            self.work_hours.currentIndexChanged.connect(self._send_work_hours)
+            layout.addRow("Your complexity estimate", self.work_hours)
+            row = QHBoxLayout()
+            self.bookmark = QPushButton(
+                QIcon(str(ICONS / "bookmark_empty.png")), "Bookmark"
+            )
+            self.bookmark.setCheckable(True)
+            self.bookmark.toggled.connect(self._send_bookmark)
+            row.addWidget(self.bookmark)
+            self.didnt_use = QPushButton("I didn't use this...")
+            self.didnt_use.clicked.connect(self._didnt_use_menu)
+            row.addWidget(self.didnt_use)
+            layout.addRow(row)
+            self.account.rating_changed.connect(self._rating_changed)
+            self.account.request_rating(self.asset_id)
+            self._rating_changed(self.asset_id)
+        content.addWidget(box)
+        content.addWidget(QLabel("Comments"))
+        self.comments = QLabel("Loading comments...")
+        self.comments.setTextFormat(Qt.PlainText)
+        self.comments.setWordWrap(True)
+        self.comments.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        content.addWidget(self.comments)
+        if self.account.logged_in:
+            row = QHBoxLayout()
+            self.comment_text = QLineEdit()
+            self.comment_text.setPlaceholderText("Write a comment")
+            post = QPushButton("Post")
+            post.clicked.connect(self._post_comment)
+            self.comment_text.returnPressed.connect(self._post_comment)
+            row.addWidget(self.comment_text, 1)
+            row.addWidget(post)
+            content.addLayout(row)
+        self.account.comments_changed.connect(self._comments_changed)
+        self.account.message.connect(self._account_message)
+        self.account.request_comments(self.base_id)
+
+    def _account_message(self, text):
+        self.setToolTip(text)
+
+    def _rating_changed(self, asset_id):
+        if asset_id != self.asset_id:
+            return
+        ratings = self.account.ratings.get(asset_id, {})
+        self.updating = True
+        try:
+            quality = ratings.get("quality") or 0
+            index = self.quality.findData(round(quality))
+            self.quality.setCurrentIndex(max(index, 0))
+            hours = ratings.get("working_hours") or 0
+            index = min(
+                range(self.work_hours.count()),
+                key=lambda i: abs(float(self.work_hours.itemData(i)) - float(hours)),
+            )
+            self.work_hours.setCurrentIndex(index)
+            self.bookmark.setChecked(self.account.is_bookmarked(asset_id))
+        finally:
+            self.updating = False
+
+    def _send(self, rating_type, value):
+        if self.updating:
+            return
+        try:
+            self.account.send_rating(self.asset_id, rating_type, value)
+        except (RuntimeError, ValueError) as exc:
+            self.setToolTip(str(exc))
+
+    def _send_quality(self):
+        self._send("quality", self.quality.currentData())
+
+    def _send_work_hours(self):
+        self._send("working_hours", self.work_hours.currentData())
+
+    def _send_bookmark(self, checked):
+        self._send("bookmarks", 1 if checked else 0)
+
+    def _didnt_use_menu(self):
+        show_didnt_use_menu(
+            self, self.asset_id, self.didnt_use.mapToGlobal(QPoint(0, 0))
+        )
+
+    def _comments_changed(self, asset_id):
+        if asset_id != self.base_id:
+            return
+        lines = []
+        for comment in self.account.comments.get(asset_id, []):
+            if not isinstance(comment, dict) or comment.get("isRemoved"):
+                continue
+            indent = "    " * int(comment.get("level") or 0)
+            header = f"{comment.get('userName') or 'User'} - {comment.get('submitDate') or ''}"
+            lines.append(f"{indent}{header}\n{indent}{comment.get('comment') or ''}")
+        self.comments.setText("\n\n".join(lines) or "No comments yet.")
+
+    def _post_comment(self):
+        try:
+            self.account.post_comment(self.base_id, self.comment_text.text())
+        except (RuntimeError, ValueError) as exc:
+            self.comments.setToolTip(str(exc))
+            return
+        self.comment_text.clear()
+
     def _set_thumbnail(self, path):
         pixmap = QPixmap(str(path or ""))
         if pixmap.isNull():
@@ -258,19 +446,131 @@ class AssetDetailDialog(QDialog):
         self.show()
 
 
+def show_didnt_use_menu(parent, asset_id, position):
+    """Ask why an asset was not used, with the server's shared reason list."""
+    account = auth.account()
+    menu = QMenu(parent)
+    reasons = account.not_used_reasons
+    if not reasons:
+        account.request_not_used_reasons()
+        loading = menu.addAction("Loading reasons... (try again)")
+        loading.setEnabled(False)
+    for reason in reasons:
+        action = menu.addAction(str(reason.get("label") or reason["id"]))
+        action.triggered.connect(
+            lambda _=False, rid=reason["id"]: account.send_didnt_use(asset_id, rid)
+        )
+    menu.addSeparator()
+    menu.addAction("No reason").triggered.connect(
+        lambda: account.send_didnt_use(asset_id)
+    )
+    menu.exec(position)
+
+
+def bookmark_badge_rect(decoration):
+    """Bottom-left badge area of a thumbnail drawn in *decoration* (a QRect)."""
+    return QRect(
+        decoration.left() + 4,
+        decoration.bottom() - BADGE_SIZE - 3,
+        BADGE_SIZE,
+        BADGE_SIZE,
+    )
+
+
+class BookmarkBadgeDelegate(QStyledItemDelegate):
+    """Draws the bookmark badge over each thumbnail, as in the Maya and Unreal bars.
+
+    A bookmarked asset shows a filled bookmark; hovering any asset shows the
+    empty outline so it can be bookmarked with one click.
+    """
+
+    def __init__(self, is_bookmarked, can_bookmark, parent=None):
+        super().__init__(parent)
+        self.is_bookmarked = is_bookmarked
+        self.can_bookmark = can_bookmark
+        self.icons = {}
+        for marked in (True, False):
+            name = "bookmark_full.png" if marked else "bookmark_empty.png"
+            self.icons[marked] = QPixmap(str(ICONS / name)).scaled(
+                BADGE_SIZE, BADGE_SIZE, Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+
+    def badge_rect(self, option, index):
+        view = QStyleOptionViewItem(option)
+        self.initStyleOption(view, index)
+        widget = view.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        decoration = style.subElementRect(
+            QStyle.SE_ItemViewItemDecoration, view, widget
+        )
+        return bookmark_badge_rect(decoration)
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        asset = index.data(Qt.UserRole)
+        if not isinstance(asset, dict) or not asset.get("id"):
+            return
+        if not self.can_bookmark():
+            return
+        marked = self.is_bookmarked(asset["id"])
+        if marked or option.state & QStyle.State_MouseOver:
+            painter.drawPixmap(self.badge_rect(option, index), self.icons[marked])
+
+
 class AssetGrid(QListWidget):
     drag_requested = Signal(object)
+    bookmark_clicked = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.press_position = None
         self.press_item = None
+        self.setMouseTracking(True)
+
+    def bookmark_badge_rect(self, item):
+        """Where the bookmark badge of *item* is drawn, in viewport coordinates."""
+        delegate = self.itemDelegate()
+        if not isinstance(delegate, BookmarkBadgeDelegate):
+            return QRect()
+        option = QStyleOptionViewItem()
+        # The view's own options carry its icon-mode layout (icon above text).
+        if hasattr(self, "initViewItemOption"):
+            self.initViewItemOption(option)
+        else:
+            option = self.viewOptions()
+        option.rect = self.visualItemRect(item)
+        return delegate.badge_rect(option, self.indexFromItem(item))
+
+    def bookmark_badge_at(self, position):
+        """The item whose bookmark badge is under *position*, or None."""
+        item = self.itemAt(position)
+        if item is not None and self.bookmark_badge_rect(item).contains(position):
+            return item
+        return None
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            badge = self.bookmark_badge_at(event.pos())
+            if badge is not None:
+                # The badge is a button: no selection and no drag start.
+                self.press_position = None
+                self.press_item = None
+                self.bookmark_clicked.emit(badge)
+                event.accept()
+                return
             self.press_position = event.pos()
             self.press_item = self.itemAt(event.pos())
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        # A quick second click on the badge toggles again, not "open asset".
+        if event.button() == Qt.LeftButton:
+            badge = self.bookmark_badge_at(event.pos())
+            if badge is not None:
+                self.bookmark_clicked.emit(badge)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
         if (
@@ -331,7 +631,13 @@ class SearchFilters(QWidget):
         self.animated.setChecked(values.get("animated", False))
         self.nodes = QCheckBox("Uses Geometry Nodes")
         self.nodes.setChecked(values.get("modifiers") == "nodes")
-        for checkbox in (self.animated, self.nodes):
+        self.true_hdr = QCheckBox("True HDR only")
+        self.true_hdr.setToolTip("Only HDRIs with real high dynamic range data.")
+        self.true_hdr.setChecked(values.get("trueHDR", False))
+        self.bookmarked = QCheckBox("Bookmarked only")
+        self.bookmarked.setChecked(values.get("bookmarks_rating") == 1)
+        self.logged_in = False
+        for checkbox in (self.animated, self.nodes, self.true_hdr, self.bookmarked):
             self.form.addRow(checkbox)
             checkbox.toggled.connect(self._changed)
         self.ranges = {}
@@ -386,16 +692,29 @@ class SearchFilters(QWidget):
             values["animated"] = True
         if self.nodes.isChecked():
             values["modifiers"] = "nodes"
+        if self.true_hdr.isChecked():
+            values["trueHDR"] = True
+        if self.bookmarked.isChecked() and self.logged_in:
+            values["bookmarks_rating"] = 1
         for prefix, (enabled, low, high, _, scale, _) in self.ranges.items():
             if enabled.isChecked():
                 values[prefix + "_gte"] = low.value() * scale
                 values[prefix + "_lte"] = high.value() * scale
         return values
 
+    def set_logged_in(self, logged_in):
+        self.logged_in = bool(logged_in)
+        self.form.setRowVisible(self.bookmarked, self.logged_in)
+        self._update_label()
+
     def set_asset_type(self, asset_type):
-        self.form.setRowVisible(self.choices["modelStyle"], asset_type != "scene")
+        self.form.setRowVisible(
+            self.choices["modelStyle"], asset_type not in {"scene", "hdr"}
+        )
         for widget in (self.choices["condition"], self.animated, self.nodes):
             self.form.setRowVisible(widget, asset_type == "model")
+        self.form.setRowVisible(self.true_hdr, asset_type == "hdr")
+        self.form.setRowVisible(self.bookmarked, self.logged_in)
         for _, _, _, row, _, types in self.ranges.values():
             self.form.setRowVisible(row, asset_type in types)
         self._update_label()
@@ -408,7 +727,7 @@ class SearchFilters(QWidget):
         )
         count += sum(
             checkbox.isChecked() and self.form.isRowVisible(checkbox)
-            for checkbox in (self.animated, self.nodes)
+            for checkbox in (self.animated, self.nodes, self.true_hdr, self.bookmarked)
         )
         count += sum(
             enabled.isChecked() and self.form.isRowVisible(row)
@@ -427,6 +746,8 @@ class SearchFilters(QWidget):
             combo.setCurrentIndex(0)
         self.animated.setChecked(False)
         self.nodes.setChecked(False)
+        self.true_hdr.setChecked(False)
+        self.bookmarked.setChecked(False)
         for enabled, *_ in self.ranges.values():
             enabled.setChecked(False)
         self.blockSignals(False)
@@ -448,21 +769,46 @@ class Browser(QWidget):
         self.client.thumbnail.connect(self._thumbnail)
         self.client.error.connect(self._error)
         settings.events.changed.connect(self._settings_changed)
+        self.account = auth.account()
+        self.account.changed.connect(self._account_changed)
+        self.account.message.connect(self._account_message)
+        self.account.categories_changed.connect(self._update_categories)
+        self.history = []
+        self.history_index = -1
+        self.navigating = False
+        self.last_clipboard = ""
+        self.hdri_jobs = []
+        try:
+            from . import scene_assets
+
+            scene_assets.register_callbacks()
+        except (ImportError, hou.Error) as exc:
+            self.prefs_error = str(exc)
 
         layout = QVBoxLayout(self)
         search_row = QHBoxLayout()
+        self.back = QToolButton()
+        self.back.setArrowType(Qt.LeftArrow)
+        self.back.setToolTip("Previous search")
+        self.back.clicked.connect(lambda: self._navigate(-1))
+        self.forward = QToolButton()
+        self.forward.setArrowType(Qt.RightArrow)
+        self.forward.setToolTip("Next search")
+        self.forward.clicked.connect(lambda: self._navigate(1))
+        search_row.addWidget(self.back)
+        search_row.addWidget(self.forward)
         self.query = QLineEdit()
         self.query.setPlaceholderText("Search Blendkit")
         self.query.returnPressed.connect(self.search)
         search_row.addWidget(self.query, 1)
         self.asset_type = QComboBox()
-        for label, value in (
-            ("Models", "model"),
-            ("Materials", "material"),
-            ("Scenes", "scene"),
-        ):
+        for label, value in ASSET_TYPES:
             self.asset_type.addItem(label, value)
         search_row.addWidget(self.asset_type)
+        self.category = QComboBox()
+        self.category.setToolTip("Category")
+        self.category.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        search_row.addWidget(self.category)
         search_button = QPushButton("Search")
         search_button.clicked.connect(self.search)
         search_row.addWidget(search_button)
@@ -487,6 +833,9 @@ class Browser(QWidget):
         )
         self.free_first.setChecked(self.prefs.search_free_only)
         options_row.addWidget(self.free_first)
+        self.account_button = QToolButton()
+        self.account_button.setPopupMode(QToolButton.InstantPopup)
+        options_row.addWidget(self.account_button)
         layout.addLayout(options_row)
         self.filters = SearchFilters(self.prefs.search_filters)
         layout.addWidget(self.filters)
@@ -499,8 +848,21 @@ class Browser(QWidget):
         self.free_first.toggled.connect(self._search_options_changed)
         self.asset_type.currentIndexChanged.connect(self._asset_type_changed)
         self.filters.set_asset_type(self.asset_type.currentData())
+        self.filters.set_logged_in(self.account.logged_in)
+        self._update_categories()
+        self.category.currentIndexChanged.connect(self._category_changed)
+        self._update_account()
+        QApplication.clipboard().dataChanged.connect(self._check_clipboard)
 
         self.grid = AssetGrid()
+        self.grid.setItemDelegate(
+            BookmarkBadgeDelegate(
+                self.account.is_bookmarked,
+                lambda: self.account.logged_in,
+                self.grid,
+            )
+        )
+        self.grid.bookmark_clicked.connect(self._toggle_bookmark)
         self.grid.setViewMode(QListView.IconMode)
         self.grid.setResizeMode(QListView.Adjust)
         self.grid.setMovement(QListView.Static)
@@ -530,6 +892,145 @@ class Browser(QWidget):
         layout.addLayout(bottom)
         self._resize_grid()
         self.search()
+
+    # Account, categories, history, clipboard -------------------------------
+
+    def _update_account(self):
+        menu = QMenu(self.account_button)
+        if self.account.logged_in:
+            self.account_button.setText(self.account.display_name())
+            if self.account.user_id:
+                menu.addAction("My assets").triggered.connect(self._my_assets)
+            menu.addAction("Bookmarked assets").triggered.connect(self._bookmarks)
+            menu.addSeparator()
+            menu.addAction("Log out").triggered.connect(self.account.logout)
+        else:
+            self.account_button.setText("Log in")
+            menu.addAction("Log in").triggered.connect(
+                lambda: self.account.login(signup=False)
+            )
+            menu.addAction("Sign up").triggered.connect(
+                lambda: self.account.login(signup=True)
+            )
+        self.account_button.setMenu(menu)
+
+    def _account_changed(self):
+        self._update_account()
+        was = self.filters.logged_in
+        self.filters.set_logged_in(self.account.logged_in)
+        if was != self.account.logged_in:
+            # Prices, locks and bookmarks depend on the account.
+            self.search()
+        else:
+            self._refresh_icons()
+
+    def _account_message(self, text):
+        if text:
+            self.status.setText(text)
+
+    def _my_assets(self):
+        if self.account.user_id:
+            self._search_author(self.account.user_id)
+
+    def _bookmarks(self):
+        self.filters.bookmarked.setChecked(True)
+        self.filters.toggle.setChecked(True)
+
+    def _update_categories(self):
+        current = self.category.currentData()
+        self.category.blockSignals(True)
+        self.category.clear()
+        self.category.addItem("All categories", "")
+        for label, slug in asset_categories(
+            self.account.categories, self.asset_type.currentData()
+        ):
+            self.category.addItem(label, slug)
+        index = self.category.findData(current)
+        self.category.setCurrentIndex(max(index, 0))
+        self.category.setVisible(self.category.count() > 1)
+        self.category.blockSignals(False)
+
+    def _category_changed(self):
+        self.search()
+
+    def _state(self):
+        return (
+            self.query.text().strip(),
+            self.asset_type.currentData(),
+            self.category.currentData() or "",
+        )
+
+    def _push_history(self):
+        state = self._state()
+        if self.navigating or (
+            self.history_index >= 0 and self.history[self.history_index] == state
+        ):
+            return
+        del self.history[self.history_index + 1 :]
+        self.history.append(state)
+        self.history = self.history[-50:]
+        self.history_index = len(self.history) - 1
+        self._update_history_buttons()
+
+    def _update_history_buttons(self):
+        self.back.setEnabled(self.history_index > 0)
+        self.forward.setEnabled(self.history_index < len(self.history) - 1)
+
+    def _navigate(self, step):
+        index = self.history_index + step
+        if not 0 <= index < len(self.history):
+            return
+        self.history_index = index
+        query, asset_type, category = self.history[index]
+        self.navigating = True
+        try:
+            for widget in (self.asset_type, self.category):
+                widget.blockSignals(True)
+            self.query.setText(query)
+            self.asset_type.setCurrentIndex(self.asset_type.findData(asset_type))
+            self.filters.set_asset_type(asset_type)
+            self._update_categories()
+            self.category.setCurrentIndex(max(self.category.findData(category), 0))
+            for widget in (self.asset_type, self.category):
+                widget.blockSignals(False)
+            self.search()
+        finally:
+            self.navigating = False
+        self._update_history_buttons()
+
+    def _check_clipboard(self):
+        if not self.prefs.clipboard_scan:
+            return
+        text = QApplication.clipboard().text()
+        if text == self.last_clipboard:
+            return
+        self.last_clipboard = text
+        parsed = parse_clipboard(text)
+        if parsed is None:
+            return
+        asset_type, query = parsed
+        self.asset_type.blockSignals(True)
+        self.asset_type.setCurrentIndex(self.asset_type.findData(asset_type))
+        self.asset_type.blockSignals(False)
+        self.filters.set_asset_type(asset_type)
+        self._update_categories()
+        self.category.setCurrentIndex(0)
+        self.query.setText(query)
+        self.search()
+
+    def _refresh_icons(self):
+        for item in self.items.values():
+            asset = item.data(Qt.UserRole)
+            directory = (
+                Path(self.prefs.cache_dir()) / f"{asset.get('assetType')}_search"
+            )
+            item.setIcon(
+                thumbnail_icon(
+                    asset,
+                    cached_thumbnail(asset, directory) or "",
+                    self.prefs.thumbnail_size,
+                )
+            )
 
     def _resize_grid(self):
         size = self.prefs.thumbnail_size
@@ -580,6 +1081,10 @@ class Browser(QWidget):
 
     def _asset_type_changed(self):
         self.filters.set_asset_type(self.asset_type.currentData())
+        self.category.blockSignals(True)
+        self.category.setCurrentIndex(0)
+        self.category.blockSignals(False)
+        self._update_categories()
         self.search()
 
     def _search_options_changed(self):
@@ -603,6 +1108,7 @@ class Browser(QWidget):
             "free_first": self.free_first.isChecked(),
             "order": self.order.currentData(),
             "filters": self.filters.values(),
+            "category": self.category.currentData() or "",
         }
         try:
             settings.validate_search_options(options["order"], options["filters"])
@@ -628,6 +1134,7 @@ class Browser(QWidget):
             self.grid.clear()
             self.items.clear()
             self.next_url = ""
+            self._push_history()
         self.client.search_requested.emit(
             self.request_id,
             self.query.text().strip(),
@@ -681,8 +1188,13 @@ class Browser(QWidget):
     def _thumbnail(self, asset_id, path):
         item = self.items.get(str(asset_id))
         if item:
+            asset = item.data(Qt.UserRole)
             item.setIcon(
-                thumbnail_icon(item.data(Qt.UserRole), path, self.prefs.thumbnail_size)
+                thumbnail_icon(
+                    asset,
+                    path,
+                    self.prefs.thumbnail_size,
+                )
             )
 
     def _error(self, request_id, message):
@@ -710,10 +1222,30 @@ class Browser(QWidget):
         if not QDesktopServices.openUrl(QUrl(url)):
             self.status.setText("Could not open the Blendkit asset page.")
 
+    def _import_hdri(self, item, context="solaris"):
+        from . import hdri
+
+        try:
+            self.hdri_jobs.append(
+                hdri.start(item.data(Qt.UserRole), context, self.status.setText)
+            )
+        except (OSError, ValueError, RuntimeError, hou.Error) as exc:
+            self.status.setText(f"Blendkit HDRI import failed: {exc}")
+            hou.ui.displayMessage(str(exc), severity=hou.severityType.Error)
+
     def _place_asset(self, item, dragging=False, context="solaris"):
         from . import placement
         from .download import BlenderConfigurationError
 
+        if item.data(Qt.UserRole).get("assetType") == "hdr":
+            if context is None:
+                viewer = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.SceneViewer)
+                obj = viewer and viewer.pwd().childTypeCategory() == (
+                    hou.objNodeTypeCategory()
+                )
+                context = "obj" if obj else "solaris"
+            self._import_hdri(item, context)
+            return
         try:
             placement.start(
                 item.data(Qt.UserRole),
@@ -775,19 +1307,24 @@ class Browser(QWidget):
             return
         asset = item.data(Qt.UserRole)
         menu = QMenu(self)
-        place = menu.addAction(
-            "Assign Material in Solaris (Recommended)"
-            if asset["assetType"] == "material"
-            else "Place in Solaris (Recommended)"
+        labels = {
+            "material": (
+                "Assign Material in Solaris (Recommended)",
+                "Assign Basic Material in OBJ",
+            ),
+            "hdr": (
+                "Add as Dome Light in Solaris (Recommended)",
+                "Add as Environment Light in OBJ",
+            ),
+        }.get(
+            asset["assetType"],
+            ("Place in Solaris (Recommended)", "Place in OBJ (Basic)"),
         )
+        place = menu.addAction(labels[0])
         menu.setDefaultAction(place)
         place.setEnabled(asset.get("canDownload", True) != 0)
         place.triggered.connect(lambda: self._place_asset(item))
-        obj_place = menu.addAction(
-            "Assign Basic Material in OBJ"
-            if asset["assetType"] == "material"
-            else "Place in OBJ (Basic)"
-        )
+        obj_place = menu.addAction(labels[1])
         obj_place.setEnabled(asset.get("canDownload", True) != 0)
         obj_place.triggered.connect(lambda: self._place_asset(item, context="obj"))
         menu.addSeparator()
@@ -797,6 +1334,19 @@ class Browser(QWidget):
         if author.get("id"):
             more = menu.addAction("More by this author")
             more.triggered.connect(lambda: self._search_author(author["id"]))
+        account = auth.account()
+        if account.logged_in and asset.get("id"):
+            bookmarked = account.is_bookmarked(asset["id"])
+            bookmark = menu.addAction("Remove Bookmark" if bookmarked else "Bookmark")
+            bookmark.triggered.connect(
+                lambda: self._set_bookmark(asset["id"], not bookmarked)
+            )
+            didnt_use = menu.addAction("I didn't use this...")
+            didnt_use.triggered.connect(
+                lambda: show_didnt_use_menu(
+                    self, asset["id"], self.grid.viewport().mapToGlobal(position)
+                )
+            )
         copy_id = menu.addAction("Copy Asset ID")
         copy_id.triggered.connect(
             lambda: QApplication.clipboard().setText(
@@ -810,6 +1360,20 @@ class Browser(QWidget):
             cancel = menu.addAction("Cancel Current Placement / Download")
             cancel.triggered.connect(placement.cancel)
         menu.exec(self.grid.viewport().mapToGlobal(position))
+
+    def _set_bookmark(self, asset_id, bookmarked):
+        try:
+            self.account.set_bookmark(asset_id, bookmarked)
+        except (RuntimeError, ValueError) as exc:
+            self.status.setText(str(exc))
+            return
+        self.grid.viewport().update()
+
+    def _toggle_bookmark(self, item):
+        asset = item.data(Qt.UserRole)
+        if isinstance(asset, dict) and asset.get("id"):
+            marked = self.account.is_bookmarked(asset["id"])
+            self._set_bookmark(asset["id"], not marked)
 
     def _search_author(self, author_id):
         self.query.setText(f"author_id:{author_id}")

@@ -1,7 +1,13 @@
-"""Integration tests; run with Houdini's hython."""
+"""Integration tests.
+
+Run with Houdini's hython for the full suite. Without Houdini (CI), ``hou``
+is replaced by ``fake_hou`` and the tests that build Houdini nodes are
+skipped; the rest run against real USD (``usd-core``) and PySide6.
+"""
 
 import io
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -9,7 +15,17 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-import hou
+try:
+    import hou
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import fake_hou as hou
+
+    sys.modules["hou"] = hou
+
+REAL_HOUDINI = not getattr(hou, "IS_FAKE", False)
+needs_houdini = unittest.skipUnless(REAL_HOUDINI, "needs Houdini (run with hython)")
+
 from bk_houdini.bk_proxor import prx_format
 from bk_houdini.import_usd import import_usd
 from pxr import Sdf, Usd, UsdGeom, UsdShade
@@ -29,6 +45,47 @@ from qtpy.QtGui import QAction, QColor, QImage, QMouseEvent, QPixmap
 from qtpy.QtTest import QTest
 from qtpy.QtWidgets import QApplication, QDialog, QPushButton, QWidget
 
+_SESSION_DIRECTORY = tempfile.TemporaryDirectory()
+_SESSION_PATCHES = []
+
+
+def setUpModule():
+    """Keep tests away from the real Blendkit login of this machine."""
+    from bk_houdini import auth
+
+    directory = Path(_SESSION_DIRECTORY.name)
+    _SESSION_PATCHES.extend(
+        (
+            patch.object(
+                auth, "_session_path", return_value=directory / "session.json"
+            ),
+            patch.object(
+                auth,
+                "blender_preferences_path",
+                return_value=directory / "missing" / "preferences.json",
+            ),
+        )
+    )
+    for active in _SESSION_PATCHES:
+        active.start()
+
+
+def tearDownModule():
+    from bk_houdini import client
+
+    # A Client bridge stops its worker thread on QApplication.aboutToQuit,
+    # which never fires in a test run; a QThread still running when Python
+    # exits aborts the process (and fails CI) after all tests passed.
+    app = QApplication.instance()
+    if app is not None:
+        for bridge in app.findChildren(client.ClientBridge):
+            bridge.thread.quit()
+            bridge.thread.wait()
+    client._bridge = None
+    for active in reversed(_SESSION_PATCHES):
+        active.stop()
+    _SESSION_DIRECTORY.cleanup()
+
 
 class ImportUsdTests(unittest.TestCase):
     def test_qtpy_uses_houdinis_pyside(self):
@@ -42,6 +99,7 @@ class ImportUsdTests(unittest.TestCase):
             preview = prx_format.read_prx(path)
             self.assertEqual(len(preview["data"]["line"]["pos"]), 2)
 
+    @needs_houdini
     def test_reference_composes_and_preserves_existing_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "asset.usda")
@@ -79,6 +137,7 @@ class ImportUsdTests(unittest.TestCase):
             finally:
                 parent.destroy()
 
+    @needs_houdini
     def test_missing_file_does_not_create_node(self):
         stage = hou.node("/stage")
         before = len(stage.children())
@@ -86,6 +145,7 @@ class ImportUsdTests(unittest.TestCase):
             import_usd("missing.usd")
         self.assertEqual(len(stage.children()), before)
 
+    @needs_houdini
     def test_invalid_usd_does_not_leave_a_node(self):
         stage = hou.node("/stage")
         before = len(stage.children())
@@ -96,6 +156,7 @@ class ImportUsdTests(unittest.TestCase):
                 import_usd(str(path))
         self.assertEqual(len(stage.children()), before)
 
+    @needs_houdini
     def test_asset_named_nodes_unique_usd_roots_and_persistent_identity(self):
         from bk_houdini.import_usd import place_usd
         from pxr import Tf
@@ -161,6 +222,7 @@ class ImportUsdTests(unittest.TestCase):
                 restored.destroy()
                 parent.destroy()
 
+    @needs_houdini
     def test_solaris_asset_merge_preserves_base_transforms_reload_and_rollback(self):
         from bk_houdini.import_usd import place_usd
         from pxr import Gf
@@ -238,6 +300,7 @@ class ImportUsdTests(unittest.TestCase):
                 restored.destroy()
                 parent.destroy()
 
+    @needs_houdini
     def test_obj_packed_usd_assets_are_independent_and_preserve_axes_units_identity(
         self,
     ):
@@ -321,6 +384,7 @@ class ImportUsdTests(unittest.TestCase):
                 restored.destroy()
                 parent.destroy()
 
+    @needs_houdini
     def test_obj_import_errors_do_not_leave_objects_or_change_existing_geometry(self):
         from bk_houdini.import_usd import place_obj_usd
 
@@ -360,6 +424,7 @@ class ImportUsdTests(unittest.TestCase):
         finally:
             parent.destroy()
 
+    @needs_houdini
     def test_manual_usd_import_defaults_to_solaris_with_explicit_obj_action(self):
         from bk_houdini import import_usd as importer
 
@@ -449,6 +514,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.addCleanup(obj.destroy)
         return obj
 
+    @needs_houdini
     def test_obj_import_defaults_to_original_materials_and_setting_keeps_packed(self):
         from bk_houdini import obj_material, settings
         from bk_houdini.import_usd import place_obj_usd
@@ -494,6 +560,7 @@ class ObjMaterialTests(unittest.TestCase):
             self.assertTrue(obj_material.requires_unpack(packed))
             self.assertEqual(packed.displayNode().type().name(), "xform")
 
+    @needs_houdini
     def test_default_obj_unpack_handles_unbound_and_all_unsupported_materials(self):
         from bk_houdini import obj_material, settings
         from bk_houdini.import_usd import place_obj_usd
@@ -526,6 +593,7 @@ class ObjMaterialTests(unittest.TestCase):
                 )
         self.assertEqual(hou.node("/mat").children(), baseline)
 
+    @needs_houdini
     def test_restore_original_subset_bindings_after_override_and_separate_branches(
         self,
     ):
@@ -591,6 +659,7 @@ class ObjMaterialTests(unittest.TestCase):
             )
             self.assertEqual(node.userData("blendkit.usd_material_path"), path)
 
+    @needs_houdini
     def test_original_restore_consent_provenance_and_rollback(self):
         from bk_houdini import obj_material
 
@@ -633,6 +702,7 @@ class ObjMaterialTests(unittest.TestCase):
         with self.assertRaisesRegex(FileNotFoundError, "Original USD"):
             obj_material.restore_original_materials(obj)
 
+    @needs_houdini
     def test_original_restore_preserves_obj_fallback_only_on_unsupported_parts(self):
         from bk_houdini import obj_material
 
@@ -661,6 +731,7 @@ class ObjMaterialTests(unittest.TestCase):
             self.assertEqual(prim.stringAttribValue("shop_materialpath"), expected)
         self.assertEqual(obj.parm("shop_materialpath").eval(), "")
 
+    @needs_houdini
     def test_original_restore_all_unsupported_and_selected_action_cancel_report(self):
         from bk_houdini import obj_material
 
@@ -706,6 +777,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.assertEqual(obj.children(), children)
         self.assertEqual(hou.node("/mat").children(), shaders)
 
+    @needs_houdini
     def test_material_report_is_non_modal_persistent_and_replaces_stale_notes(self):
         from bk_houdini import obj_material
 
@@ -747,6 +819,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.assertIsNone(self.obj.userData("blendkit.obj_material_report"))
         self.assertIsNone(self.obj.userData("blendkit.obj_material_summary"))
 
+    @needs_houdini
     def test_native_shader_textures_channels_interfaces_and_model_identity(self):
         from bk_houdini import obj_material
 
@@ -848,6 +921,7 @@ class ObjMaterialTests(unittest.TestCase):
             uv.geometry().intrinsicValue("primitivecount"),
         )
 
+    @needs_houdini
     def test_errors_preserve_assignment_flags_and_leave_no_orphans(self):
         from bk_houdini import obj_material
 
@@ -929,6 +1003,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.assertEqual(self.obj.displayNode(), self.source)
         self.assertEqual(self.obj.renderNode(), self.source)
 
+    @needs_houdini
     def test_packed_consent_separate_render_branch_and_replaced_target(self):
         from bk_houdini import obj_material
 
@@ -973,6 +1048,7 @@ class ObjMaterialTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not editable"):
             obj_material.assign_material(str(self.path), self.obj)
 
+    @needs_houdini
     def test_material_hover_consent_download_and_completion_routing(self):
         from bk_houdini import placement
 
@@ -1082,6 +1158,7 @@ class ObjMaterialTests(unittest.TestCase):
         session.timer.start()
         return session, job
 
+    @needs_houdini
     def test_material_confirmation_handles_real_nested_qt_drag_events(self):
         from bk_houdini import placement
 
@@ -1117,6 +1194,7 @@ class ObjMaterialTests(unittest.TestCase):
         job.start.assert_called_once()
         job.cancel.assert_not_called()
 
+    @needs_houdini
     def test_closed_session_during_confirmation_never_starts_download(self):
         session, job = self._material_drag_session()
         ui = Mock()
@@ -1905,6 +1983,7 @@ class PlacementTests(unittest.TestCase):
             self.assertIn("Settings > Files", failures[0])
             bridge.operation_requested.emit.assert_not_called()
 
+    @needs_houdini
     def test_obj_context_registers_native_state_with_explicit_solaris_selection(
         self,
     ):
@@ -1950,6 +2029,7 @@ class PlacementTests(unittest.TestCase):
                 ),
             )
 
+    @needs_houdini
     def test_obj_raycast_uses_world_transforms_and_invalidates_collision_cache(self):
         from bk_houdini import placement
 
@@ -2001,6 +2081,7 @@ class PlacementTests(unittest.TestCase):
         finally:
             obj.destroy()
 
+    @needs_houdini
     def test_empty_obj_viewport_uses_ground_without_lop_only_query(self):
         from bk_houdini import placement
 
@@ -2022,6 +2103,7 @@ class PlacementTests(unittest.TestCase):
             self.assertFalse(session.valid)
         viewport.queryWorldPositionAndNormal.assert_not_called()
 
+    @needs_houdini
     def test_finished_placement_routes_to_obj_without_solaris_nodes(self):
         from bk_houdini import placement
 
@@ -2137,6 +2219,7 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 2)
         download._blender_version.cache_clear()
 
+    @needs_houdini
     def test_bbox_and_proxor_match_solaris_units_and_axes(self):
         from bk_houdini import placement
 
@@ -2167,6 +2250,7 @@ class PlacementTests(unittest.TestCase):
                 arrow.boundingBox().maxvec()[2], mesh.boundingBox().maxvec()[2]
             )
 
+    @needs_houdini
     def test_preview_progress_uses_bbox_side_fill_and_proxor_green_reveal(self):
         from bk_houdini import placement
 
@@ -2233,6 +2317,7 @@ class PlacementTests(unittest.TestCase):
         _, flat_mesh = placement.proxor_progress_geometry(hou.Geometry(), flat, 0)
         self.assertEqual(flat_mesh.pointFloatAttribValues("Alpha"), (1, 1, 1))
 
+    @needs_houdini
     def test_preview_progress_preserves_transform_and_ignores_repeated_or_closed_updates(
         self,
     ):
@@ -2255,6 +2340,7 @@ class PlacementTests(unittest.TestCase):
             drawable.setTransform.assert_called_once_with(transform)
             drawable.show.assert_called_once_with(True)
 
+    @needs_houdini
     def test_surface_pick_and_ground_fallback(self):
         from bk_houdini.placement import pick_surface
 
@@ -2276,6 +2362,7 @@ class PlacementTests(unittest.TestCase):
         viewport.mapToWorld.return_value = (hou.Vector3(1, 0, 0), hou.Vector3(2, 4, 3))
         self.assertFalse(pick_surface(None, viewport, 10, 20)[2])
 
+    @needs_houdini
     def test_transformed_left_handed_mesh_collision_and_invalid_topology(self):
         from bk_houdini.placement import pick_surface, usd_collision_geometry
         from pxr import Gf
@@ -2411,6 +2498,7 @@ class PlacementTests(unittest.TestCase):
                 session.job.cancel.assert_called_once()
                 session.lines.enable.assert_called_once_with(False)
 
+    @needs_houdini
     def test_place_usd_converts_axes_units_and_aligns_to_surface(self):
         from bk_houdini.import_usd import place_usd
         from pxr import Gf
@@ -2476,6 +2564,11 @@ class PlacementTests(unittest.TestCase):
             stale_stage.GetRootLayer().Save()
             stale_wrapper = stale_output.with_suffix(".usda")
             stale_wrapper.write_text("#usda 1.0\n", encoding="utf-8")
+            # A current export stamp, so the empty-material check is what removes it.
+            stale_output.with_suffix(".export.json").write_text(
+                f'{{"export_format_version": {download.EXPORT_FORMAT_VERSION}}}',
+                encoding="utf-8",
+            )
             with self.assertLogs(download.LOG, level="WARNING"):
                 bridge.task_updated.emit(
                     job.request_id,
@@ -2563,6 +2656,35 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(valid.read_bytes(), content)
             self.assertTrue(valid_wrapper.is_file())
 
+    def test_cached_export_from_older_exporter_is_discarded(self):
+        from bk_houdini import download
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            usd = root / "soldier_2K_1.usd"
+            wrapper = usd.with_suffix(".usda")
+            stamp = usd.with_suffix(".export.json")
+            blend = usd.with_suffix(".blend")
+            for path in (usd, wrapper, blend):
+                path.write_text("x", encoding="utf-8")
+            self.assertFalse(download.export_is_current(wrapper))
+            self.assertTrue(download._discard_stale_export(usd))
+            self.assertEqual(sorted(p.name for p in root.iterdir()), [blend.name])
+            self.assertFalse(download._discard_stale_export(usd))
+
+            usd.write_text("x", encoding="utf-8")
+            stamp.write_text('{"export_format_version": 1}', encoding="utf-8")
+            self.assertTrue(download._discard_stale_export(usd))
+            usd.write_text("x", encoding="utf-8")
+            stamp.write_text(
+                f'{{"export_format_version": {download.EXPORT_FORMAT_VERSION}}}',
+                encoding="utf-8",
+            )
+            self.assertTrue(download.export_is_current(wrapper))
+            self.assertFalse(download._discard_stale_export(usd))
+            self.assertTrue(usd.is_file())
+
+    @needs_houdini
     def test_material_placement_binds_only_picked_prim_and_rolls_back_missing_target(
         self,
     ):
@@ -2634,6 +2756,621 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(parent.displayNode(), node)
             finally:
                 parent.destroy()
+
+
+class FakeAccountBridge(QObject):
+    task_received = Signal(object)
+    login_url = Signal(str)
+    request_failed = Signal(str, str)
+    login_requested = Signal(object)
+    operation_requested = Signal(str, str, object)
+    cancel_requested = Signal(str)
+    task_updated = Signal(str, object)
+    error = Signal(str, str)
+
+    def __init__(self):
+        super().__init__()
+        self.posts = []
+        self.opted_out = False
+
+    def post(self, path, body=None):
+        self.posts.append((path, dict(body or {})))
+
+    def usage_data_opt_out(self):
+        return self.opted_out
+
+
+class FakeBrowserBridge(FakeAccountBridge):
+    search_requested = Signal(str, str, str, object, str, str)
+    results = Signal(str, object)
+    thumbnail = Signal(str, str)
+
+
+class BlenderParityTests(unittest.TestCase):
+    def setUp(self):
+        from bk_houdini import auth, client
+
+        self.app = QApplication.instance() or QApplication([])
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.bridge = FakeAccountBridge()
+        self.patches = [
+            patch.object(
+                auth, "_session_path", return_value=self.root / "session.json"
+            ),
+            patch.object(
+                auth,
+                "blender_preferences_path",
+                return_value=self.root / "config" / "preferences.json",
+            ),
+            patch.object(client, "bridge", return_value=self.bridge),
+            patch.object(auth, "_account", None),
+        ]
+        for active in self.patches:
+            active.start()
+        client.set_api_key("")
+
+    def tearDown(self):
+        from bk_houdini import client
+
+        for active in reversed(self.patches):
+            active.stop()
+        client.set_api_key("")
+        self.directory.cleanup()
+
+    # Client integration ------------------------------------------------------
+
+    def test_thumbnail_bookmark_badge_toggles_account_bookmark(self):
+        from bk_houdini import auth, browser, client, settings
+
+        bridge = FakeBrowserBridge()
+        requests = []
+        bridge.search_requested.connect(lambda *args: requests.append(args))
+        with (
+            patch.object(client, "bridge", return_value=bridge),
+            patch.object(browser.client, "bridge", return_value=bridge),
+            patch.object(settings, "_path", return_value=self.root / "prefs.json"),
+        ):
+            account = auth.account()
+            account._write_tokens({"access_token": "t", "refresh_token": "r"})
+            widget = browser.Browser()
+            widget.resize(900, 600)
+            widget.show()
+            QTest.qWait(20)
+            bridge.results.emit(
+                requests[-1][0],
+                {
+                    "results": [{"assetBaseId": "base", "id": "version", "name": "A"}],
+                    "count": 1,
+                    "next": None,
+                },
+            )
+            QTest.qWait(20)
+            grid = widget.grid
+            item = grid.item(0)
+            badge = grid.bookmark_badge_rect(item)
+            thumbnail = grid.visualItemRect(item)
+            self.assertTrue(thumbnail.contains(badge))
+            self.assertFalse(account.is_bookmarked("version"))
+
+            # A click on the thumbnail itself only selects.
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=thumbnail.center())
+            self.assertFalse(account.is_bookmarked("version"))
+
+            grid.clearSelection()
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=badge.center())
+            self.assertTrue(account.is_bookmarked("version"))
+            self.assertEqual(
+                bridge.posts[-1],
+                (
+                    "/ratings/send_rating",
+                    {
+                        "asset_id": "version",
+                        "rating_type": "bookmarks",
+                        "rating_value": 1.0,
+                    },
+                ),
+            )
+            self.assertEqual(grid.selectedItems(), [])
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=badge.center())
+            self.assertFalse(account.is_bookmarked("version"))
+            widget.close()
+
+    def test_versions_and_launch_arguments_match_blender(self):
+        import bk_houdini
+        from bk_houdini import client
+
+        with patch.object(bk_houdini, "__version__", "0.1.2512051230-alpha"):
+            self.assertEqual(client.addon_version(), "0.1.2512051230")
+        with patch.object(bk_houdini, "__version__", "dev"):
+            self.assertEqual(client.addon_version(), client.DEV_VERSION)
+        client.set_api_key("token")
+        data = client.report_data()
+        self.assertEqual(data["api_key"], "token")
+        self.assertEqual(data["software"], "Houdini")
+        self.assertEqual(data["software_version"], hou.applicationVersionString())
+        arguments = client.launch_arguments(
+            "bk_client",
+            62485,
+            {
+                "server": "https://www.blendkit.com",
+                "global_dir": "D:/blendkit",
+                "proxy_which": "CUSTOM",
+                "proxy_address": "http://proxy:8080",
+                "ssl_context": "DISABLED",
+            },
+        )
+        pairs = dict(zip(arguments[1::2], arguments[2::2]))
+        self.assertEqual(pairs["--global_dir"], "D:/blendkit")
+        self.assertEqual(pairs["--proxy_which"], "CUSTOM")
+        self.assertEqual(pairs["--proxy_address"], "http://proxy:8080")
+        self.assertEqual(pairs["--ssl_context"], "DISABLED")
+        self.assertEqual(pairs["--software"], "Houdini")
+        self.assertEqual(pairs["--version"], client.addon_version())
+        system = dict(
+            zip(
+                *[iter(client.launch_arguments("x", 1, {"proxy_address": "a"})[1:])] * 2
+            )
+        )
+        self.assertEqual(system["--proxy_which"], "SYSTEM")
+        self.assertEqual(system["--proxy_address"], "")
+        self.assertNotIn("--global_dir", system)
+
+    def test_search_url_supports_categories_hdris_and_bookmarks(self):
+        from bk_houdini.client import build_search_url
+
+        def tokens(asset_type, options, query=""):
+            url = build_search_url(
+                "https://www.blendkit.com", query, asset_type, False, "", options
+            )
+            return parse_qs(urlsplit(url).query)["query"][0].split()
+
+        category = tokens("model", {"category": "furniture"})
+        self.assertIn("category_subtree:furniture", category)
+        self.assertIn("order:-score,_score", category)
+        self.assertNotIn(
+            "category_subtree:model", tokens("model", {"category": "model"})
+        )
+        hdr = tokens(
+            "hdr",
+            {
+                "filters": {
+                    "trueHDR": True,
+                    "modelStyle": "REALISTIC",
+                    "bookmarks_rating": 1,
+                    "textureResolutionMax_gte": 1024,
+                }
+            },
+        )
+        self.assertIn("trueHDR:True", hdr)
+        self.assertIn("bookmarks_rating:1", hdr)
+        self.assertIn("textureResolutionMax_gte:1024", hdr)
+        self.assertFalse(any(token.startswith("modelStyle") for token in hdr))
+        self.assertFalse(
+            any(
+                token.startswith("trueHDR")
+                for token in tokens("model", {"filters": {"trueHDR": True}})
+            )
+        )
+
+    def test_worker_forwards_account_tasks_and_polls_slowly_when_idle(self):
+        from bk_houdini import client
+
+        worker = client._Worker()
+        worker.port, worker.api_version = 1234, "v1.13"
+        worker.timer = Mock()
+        received = []
+        worker.task_received.connect(received.append)
+        tasks = [
+            {"task_id": "a", "task_type": "login", "status": "finished"},
+            {"task_id": "b", "task_type": "categories_update", "status": "finished"},
+            {"task_id": "c", "task_type": "thumbnail_download", "status": "created"},
+            {"task_id": "d", "task_type": "search", "status": "running"},
+        ]
+        with patch.object(client, "_request", return_value=tasks):
+            worker.poll()
+        self.assertEqual([task["task_id"] for task in received], ["a", "b"])
+        worker.timer.setInterval.assert_called_with(client.IDLE_POLL_MS)
+        worker.pending["search"] = "request"
+        worker._update_interval()
+        worker.timer.setInterval.assert_called_with(client.ACTIVE_POLL_MS)
+
+    # Account -----------------------------------------------------------------
+
+    def test_blender_session_is_imported_and_login_url_uses_pkce(self):
+        import base64
+        import hashlib
+        import json
+        import time
+
+        from bk_houdini import auth
+
+        preferences = self.root / "config" / "preferences.json"
+        preferences.parent.mkdir()
+        preferences.write_text(
+            json.dumps(
+                {
+                    "api_key": "blender-token",
+                    "api_key_refresh": "refresh",
+                    "api_key_timeout": int(time.time()) + 3600,
+                    "global_dir": "unrelated",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(auth.load_session().api_key, "blender-token")
+        verifier, challenge = auth.generate_pkce_pair()
+        expected = base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode()).digest()
+        ).decode()
+        self.assertEqual(challenge, expected.rstrip("="))
+        url = auth.authorize_url("https://www.blendkit.com/", 62485, "s", "c", "1")
+        query = parse_qs(urlsplit(url).query)
+        self.assertEqual(query["client_id"], [auth.CLIENT_ID])
+        self.assertEqual(
+            query["redirect_uri"], ["http://localhost:62485/consumer/exchange/"]
+        )
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        signup = auth.authorize_url("https://www.blendkit.com", 1, "s", "c", "1", True)
+        self.assertTrue(
+            signup.startswith("https://www.blendkit.com/accounts/register/")
+        )
+
+    def test_login_logout_and_refresh_tasks_update_shared_session(self):
+        import json
+        import time
+
+        from bk_houdini import auth, client
+
+        account = auth.account()
+        self.assertFalse(account.logged_in)
+        changes = []
+        account.changed.connect(lambda: changes.append(True))
+        account.login()
+        self.assertTrue(account.login_attempt)
+        # Login completed in Blender (or here): the Client broadcasts the tokens.
+        self.bridge.task_received.emit(
+            {
+                "task_type": "login",
+                "status": "finished",
+                "result": {
+                    "access_token": "token",
+                    "refresh_token": "refresh",
+                    "expires_in": 3600,
+                },
+            }
+        )
+        self.assertTrue(account.logged_in)
+        self.assertEqual(client.api_key(), "token")
+        stored = json.loads((self.root / "session.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["api_key_refresh"], "refresh")
+        self.assertIn(("/profiles/get_user_profile", {}), self.bridge.posts)
+        self.assertTrue(changes)
+        # Expires within three days: a refresh is requested once.
+        self.bridge.posts.clear()
+        self.assertTrue(account.ensure_refresh())
+        self.assertTrue(account.ensure_refresh())
+        self.assertEqual(
+            self.bridge.posts, [("/refresh_token", {"refresh_token": "refresh"})]
+        )
+        # Another application's refresh failure is ignored; ours requiring re-login clears.
+        account.refresh_in_flight = False
+        self.bridge.task_received.emit(
+            {"task_type": "login", "status": "error", "result": {"refresh_error": True}}
+        )
+        self.assertTrue(account.logged_in)
+        account.refresh_in_flight = True
+        self.bridge.task_received.emit(
+            {
+                "task_type": "login",
+                "status": "error",
+                "result": {"refresh_error": True, "reauth_required": True},
+            }
+        )
+        self.assertFalse(account.logged_in)
+        self.assertEqual(client.api_key(), "")
+        # A fresh token is not refreshed; logout elsewhere logs out here too.
+        account._write_tokens(
+            {"access_token": "t2", "refresh_token": "r2", "expires_in": 30 * 86400}
+        )
+        self.assertGreater(account.session.api_key_timeout, time.time())
+        self.bridge.posts.clear()
+        self.assertFalse(account.ensure_refresh())
+        self.bridge.task_received.emit(
+            {"task_type": "oauth2/logout", "status": "finished"}
+        )
+        self.assertFalse(account.logged_in)
+        self.assertFalse(auth.load_session().api_key)
+
+    def test_ratings_bookmarks_comments_and_categories(self):
+        from bk_houdini import auth
+
+        account = auth.account()
+        with self.assertRaises(RuntimeError):
+            account.send_rating("version", "quality", 5)
+        account._write_tokens({"access_token": "t", "refresh_token": "r"})
+        self.bridge.posts.clear()
+        self.bridge.task_received.emit(
+            {
+                "task_type": "ratings/get_bookmarks",
+                "status": "finished",
+                "result": {"results": [{"id": "bookmarked"}]},
+            }
+        )
+        self.assertTrue(account.is_bookmarked("bookmarked"))
+        account.set_bookmark("version", True)
+        self.assertTrue(account.is_bookmarked("version"))
+        account.send_rating("version", "quality", 8)
+        self.assertEqual(
+            self.bridge.posts[-1],
+            (
+                "/ratings/send_rating",
+                {"asset_id": "version", "rating_type": "quality", "rating_value": 8.0},
+            ),
+        )
+        with self.assertRaises(ValueError):
+            account.send_rating("version", "competition", 1)
+        updated = []
+        account.rating_changed.connect(updated.append)
+        self.bridge.task_received.emit(
+            {
+                "task_type": "ratings/get_rating",
+                "status": "finished",
+                "data": {"asset_id": "other"},
+                "result": {
+                    "results": [
+                        {"ratingType": "quality", "score": 7},
+                        {"ratingType": "nodevember", "score": 1},
+                    ]
+                },
+            }
+        )
+        self.assertEqual(account.ratings["other"], {"quality": 7})
+        self.assertEqual(updated, ["other"])
+        self.bridge.task_received.emit(
+            {
+                "task_type": "comments/get_comments",
+                "status": "finished",
+                "data": {"asset_id": "base"},
+                "result": {"results": [{"comment": "Nice", "userName": "A"}]},
+            }
+        )
+        self.assertEqual(account.comments["base"][0]["comment"], "Nice")
+        account.post_comment("base", " Great asset ")
+        self.assertEqual(self.bridge.posts[-1][1]["comment_text"], "Great asset")
+        self.bridge.task_received.emit(
+            {
+                "task_type": "ratings/get_not_used_reasons",
+                "status": "finished",
+                "result": {"results": [{"id": 3, "label": "Too heavy"}]},
+            }
+        )
+        self.assertEqual(account.not_used_reasons[0]["id"], 3)
+        categories = [
+            {
+                "slug": "model",
+                "children": [
+                    {
+                        "name": "Furniture",
+                        "slug": "furniture",
+                        "children": [{"name": "Chairs", "slug": "chairs"}],
+                    },
+                ],
+            }
+        ]
+        self.bridge.task_received.emit(
+            {
+                "task_type": "categories_update",
+                "status": "finished",
+                "result": categories,
+            }
+        )
+        from bk_houdini.browser import asset_categories
+
+        self.assertEqual(
+            asset_categories(account.categories, "model"),
+            [("Furniture", "furniture"), ("    Chairs", "chairs")],
+        )
+        self.assertEqual(asset_categories(account.categories, "hdr"), [])
+        self.bridge.opted_out = True
+        self.assertFalse(account.report_usages({"scene": "x"}))
+
+    def test_clipboard_text_from_website_selects_type_and_query(self):
+        from bk_houdini.browser import parse_clipboard
+
+        base = "asset_base_id:54ff5c85-2c73-49e9-ba80-aec18616a408"
+        self.assertEqual(
+            parse_clipboard(f"{base} asset_type:hdr"),
+            ("hdr", base),
+        )
+        self.assertEqual(parse_clipboard(f"{base} asset_type:Model"), ("model", base))
+        self.assertIsNone(parse_clipboard(f"{base} asset_type:brush"))
+        self.assertIsNone(parse_clipboard("hello asset_type:model"))
+        self.assertIsNone(parse_clipboard(base))
+
+    # Settings / support ------------------------------------------------------
+
+    def test_network_settings_and_update_check(self):
+        from bk_houdini import settings
+
+        with patch.object(settings, "_path", return_value=self.root / "prefs.json"):
+            prefs = settings.Preferences(proxy_which="CUSTOM", proxy_address="proxy")
+            with self.assertRaises(ValueError):
+                settings.save(prefs)
+            prefs.proxy_address = "http://proxy:3128"
+            settings.save(prefs)
+            loaded = settings.load()
+            self.assertEqual(loaded.proxy_address, "http://proxy:3128")
+            self.assertEqual(settings.client_options(loaded)["proxy_which"], "CUSTOM")
+        releases = [
+            {"tag_name": "v0.1.2512010000", "html_url": "old"},
+            {"tag_name": "v0.1.2512090000", "html_url": "new"},
+            {"tag_name": "v0.1.2512080000", "html_url": "mid", "draft": True},
+            {"tag_name": "nightly"},
+        ]
+        self.assertEqual(
+            settings.newer_release("0.1.2512050000", releases)["html_url"], "new"
+        )
+        self.assertIsNone(settings.newer_release("0.1.2512100000", releases))
+        self.assertIn("Houdini:", settings.environment_info())
+
+    # Scene assets / HDRIs -----------------------------------------------------
+
+    @needs_houdini
+    def test_hdri_download_skips_conversion_and_reuses_existing_import(self):
+        from bk_houdini import download, hdri, scene_assets, settings
+
+        operations = []
+        self.bridge.operation_requested.connect(lambda *args: operations.append(args))
+        image = self.root / "sky_2K.exr"
+        image.write_bytes(b"exr")
+        asset = {
+            "assetType": "hdr",
+            "id": "sky-version",
+            "assetBaseId": "sky",
+            "name": "Sky",
+        }
+        job = download.AssetDownload(
+            asset, settings.Preferences(global_dir=str(self.root))
+        )
+        finished = []
+        job.finished.connect(finished.append)
+        job.start()
+        self.assertEqual(operations[-1][1], "/assets/download")
+        self.bridge.task_updated.emit(
+            job.request_id,
+            {"status": "finished", "result": {"file_paths": [str(image)]}},
+        )
+        self.assertEqual(finished, [str(image)])
+        self.assertEqual(len(operations), 1)
+        parent = hou.node("/stage").createNode("subnet")
+        try:
+            dome = hdri.import_solaris(str(image), parent, asset=asset)
+            self.assertEqual(dome.type().name().split("::")[0], "domelight")
+            self.assertEqual(hdri.dome_texture_parm(dome).eval(), str(image.resolve()))
+            self.assertEqual(dome.userData("blendkit.resolution"), "2048")
+            self.assertEqual(parent.displayNode().type().name(), "merge")
+            self.assertEqual(
+                scene_assets.existing_source(asset, "2048"), str(image.resolve())
+            )
+            self.assertIsNone(scene_assets.existing_source(asset, "4096"))
+            # A second HDRI swaps the image of the existing Blendkit Dome Light.
+            other = self.root / "night.exr"
+            other.write_bytes(b"exr")
+            again = hdri.import_solaris(
+                str(other), parent, asset={**asset, "id": "night", "name": "Night"}
+            )
+            self.assertEqual(again, dome)
+            self.assertEqual(hdri.dome_texture_parm(dome).eval(), str(other.resolve()))
+            # Reuse: a new download of a version already in the scene skips the Client.
+            reuse = download.AssetDownload(
+                {**asset, "id": "night"},
+                settings.Preferences(global_dir=str(self.root)),
+            )
+            download.RESOLUTION_BY_PATH[str(other.resolve())] = "2048"
+            dome.setUserData("blendkit.resolution", "2048")
+            reused = []
+            reuse.finished.connect(reused.append)
+            reuse.start()
+            loop = QEventLoop()
+            QTimer.singleShot(50, loop.quit)
+            loop.exec()
+            self.assertEqual(reused, [str(other.resolve())])
+            self.assertEqual(len(operations), 1)
+        finally:
+            parent.destroy()
+        envlight = hdri.import_obj(str(image), hou.node("/obj"), asset=asset)
+        try:
+            self.assertEqual(envlight.parm("env_map").eval(), str(image.resolve()))
+            self.assertEqual(
+                hdri.import_obj(str(image), hou.node("/obj"), asset=asset), envlight
+            )
+        finally:
+            envlight.destroy()
+
+    @needs_houdini
+    def test_usage_reports_and_resolution_swap(self):
+        from bk_houdini import scene_assets
+        from bk_houdini.import_usd import import_usd
+
+        path = self.root / "chair_2K.usda"
+        stage = Usd.Stage.CreateNew(str(path))
+        UsdGeom.Cube.Define(stage, "/Chair")
+        stage.GetRootLayer().Save()
+        swapped = self.root / "chair_4K.usda"
+        swapped.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        asset = {
+            "assetType": "model",
+            "id": "chair-v",
+            "assetBaseId": "chair",
+            "name": "Chair",
+        }
+        parent = hou.node("/stage").createNode("subnet")
+        root = hou.node("/")
+        previous_uuid = root.userData(scene_assets.SCENE_UUID_KEY)
+        try:
+            first = import_usd(str(path), parent, asset=asset)
+            import_usd(str(path), parent, asset=asset)
+            counts = scene_assets.collect_present_assets()
+            self.assertEqual(counts.get("chair"), 2)
+            self.assertIn("chair-v", first.userData("blendkit.asset_data"))
+            self.assertEqual(scene_assets.asset_from_node(first)["id"], "chair-v")
+            report = scene_assets.build_report("save", {"chair": 2}, now=10)
+            self.assertEqual(
+                report["assetusageSet"],
+                [{"asset": "chair", "usageCount": 2, "proximitySet": []}],
+            )
+            self.assertTrue(report["scene"])
+            self.assertIsNone(scene_assets.build_report("save", {"chair": 2}, now=20))
+            self.assertIsNotNone(
+                scene_assets.build_report("save", {"chair": 1}, now=30)
+            )
+            self.assertIsNotNone(
+                scene_assets.build_report(
+                    "save",
+                    {"chair": 1},
+                    now=30 + scene_assets.SAVE_REPORT_HEARTBEAT_SECONDS,
+                )
+            )
+            first.bypass(True)
+            self.assertEqual(scene_assets.collect_present_assets().get("chair"), 1)
+            changed = scene_assets.replace_source(str(path), str(swapped), "4096")
+            self.assertEqual(changed, 2)
+            self.assertEqual(first.parm("filepath1").eval(), str(swapped.resolve()))
+            self.assertEqual(first.userData("blendkit.resolution"), "4096")
+            self.assertEqual(
+                first.userData("blendkit.source_usd"), str(swapped.resolve())
+            )
+            with patch.object(hou, "selectedNodes", return_value=(first,)):
+                self.assertEqual(scene_assets.selected_asset_node(), first)
+        finally:
+            parent.destroy()
+            if previous_uuid:
+                root.setUserData(scene_assets.SCENE_UUID_KEY, previous_uuid)
+            else:
+                root.destroyUserData(scene_assets.SCENE_UUID_KEY)
+
+    def test_download_errors_name_the_asset_and_last_step(self):
+        from bk_houdini import download, settings
+
+        job = download.AssetDownload(
+            {"assetType": "hdr", "id": "x", "name": "Sunset"},
+            settings.Preferences(global_dir=str(self.root)),
+        )
+        failures = []
+        job.failed.connect(failures.append)
+        job.start()
+        self.bridge.task_updated.emit(
+            job.request_id,
+            {"status": "running", "progress": 40, "message": "Downloading"},
+        )
+        self.bridge.task_updated.emit(
+            job.request_id, {"status": "error", "message": "Disk full"}
+        )
+        self.assertEqual(len(failures), 1)
+        self.assertIn("Sunset: Disk full", failures[0])
+        self.assertIn("Downloading (40%)", failures[0])
+        self.assertIn("Open Client log", failures[0])
 
 
 if __name__ == "__main__":

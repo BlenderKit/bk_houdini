@@ -3,8 +3,8 @@
 This is an early Houdini 22+ integration. **Solaris USD/MaterialX is the default
 and recommended workflow.** Objects is a basic alternative for packed-USD
 geometry and native viewport/Mantra materials.
-The Blendkit menu opens a dockable browser with anonymous model, material and
-scene search, thumbnails, price and lock badges, and basic browser settings.
+The Blendkit menu opens a dockable browser with model, material, scene and HDRI
+search, categories, thumbnails, price, lock and bookmark badges, and settings.
 Search and thumbnails use the shared Blendkit Client. Double-click an asset
 to open its Blendkit page. More results load as the browser fills and scrolls.
 Right-click a browser thumbnail to open a non-modal asset detail view, as in Maya:
@@ -23,8 +23,55 @@ Blender addon (Royalty Free and Creative Commons Zero). Controls not applicable
 to the selected asset type are hidden and excluded from its search request.
 Filters/order are saved locally; changes restart pagination, and subsequent
 pages preserve the server's ordering. **Reset filters** clears the filters
-without changing the selected order. Account-only filters (my assets/bookmarks)
-are not available until login is implemented.
+without changing the selected order.
+**Bookmarked only** and the account menu's **My assets** appear after login.
+**True HDR only** applies to HDRIs. The arrows left of the search field go back
+and forward through earlier searches, and the category menu narrows results to
+a Blendkit category of the selected asset type, as in Blender.
+Copying an asset's ID on blendkit.com (text starting with `asset_base_id:`)
+searches for it in an open browser; disable this under **Settings > Search**.
+
+## Account
+
+Use **Log in** in the browser, **Blendkit > Log In / Account...** or
+**Settings > Account**. Login opens blendkit.com in the web browser, using the
+same OAuth2 flow as the Blender add-on. The shared Blendkit Client sends the
+tokens to every connected application, so logging in or out in Blender or
+Houdini applies to both while they share a Client. On first use Houdini also
+imports a login already stored by the Blender add-on. Tokens are refreshed
+before they expire and stored in `blendkit_session.json` in the Houdini user
+preferences directory.
+
+Logged in, the asset detail view rates quality and complexity, bookmarks
+assets, reports **I didn't use this** with a reason, and shows and posts
+comments. Bookmarks and ratings are also in the thumbnail context menu, and
+the bookmark badge on each thumbnail (filled when bookmarked, an outline on
+hover) toggles the bookmark with one click, as in the Maya and Unreal bars.
+Downloads use your plan, so assets included in it are no longer locked;
+purchases are still made on blendkit.com.
+
+## HDRIs
+
+HDRIs need no Blender conversion. Drag one into a Solaris viewer or choose
+**Add as Dome Light in Solaris (Recommended)** to create a Dome Light LOP in the
+shared `blendkit_assets` merge; **Add as Environment Light in OBJ** creates an
+Environment Light. As in Blender, where a new HDRI replaces the world texture,
+another HDRI replaces the image of the existing Blendkit light in that network.
+
+## Assets already in the scene
+
+Imported nodes store the asset's search data and texture resolution. Placing
+an asset version that is already in the scene at the same resolution reuses
+its converted file without downloading or converting again. Select an imported
+node and choose **Blendkit > Change Resolution of Selected Asset...** to
+download another resolution and repoint every node of that import (Solaris
+references, OBJ USD imports and HDRI lights; basic OBJ materials must be
+assigned again).
+
+When the hip file is saved, the Blendkit assets it contains are reported to
+Blendkit, in the Blender add-on's format, so creators are credited for use.
+Unchanged files are reported at most hourly. The Client's shared usage-data
+opt-out disables these reports.
 
 ## OBJ placement
 
@@ -150,7 +197,10 @@ Client's stored executable. Models/scenes create Reference and Transform LOPs;
 materials (the primary **Assign Material in Solaris (Recommended)** action)
 create a material reference and Assign Material LOP for the picked
 primitive. USD and MaterialX networks remain in the stage. The existing shelf
-tool can also reference an already-converted USD file.
+tool can also reference an already-converted USD file. A rigged mesh with
+several materials keeps each one on its own faces (one USD `GeomSubset` per
+material). Cached conversions made by an older exporter (no or an older
+`<stem>.export.json` stamp) are converted again instead of reused.
 
 Imported nodes and their `/Blendkit` USD roots use the asset's name (sanitized
 for Houdini/USD, with unique suffixes on repeated imports). Placement and
@@ -167,9 +217,19 @@ are cached until the executable changes; an explicit path is also validated
 when saving Settings. The validated path is passed to the conversion recipe,
 rather than waiting for conversion to discover a missing Blender.
 
-This slice supports anonymous downloads of unlocked assets. Login, purchases,
-and full feature parity are not implemented.
+Uploading assets remains a Blender add-on feature.
 The Proxor submodule remains inside the Houdini Python package.
+
+## Network and support
+
+**Settings > Network** sets the proxy (system, environment, none or a custom
+address), a trusted CA certificate bundle and SSL verification, plus the
+download directory, used when Houdini starts the Blendkit Client. A Client
+already started by Blender keeps its settings until it restarts.
+Download errors name the asset, the reason and the last download or conversion
+step. **Settings > Support** opens the Client log and download directory,
+copies environment information for bug reports, opens the issue tracker and
+checks GitHub for a newer release.
 
 ## Run from source
 
@@ -240,14 +300,34 @@ pdm run python dev.py release --channel stable --client-build <signed-bk_client.
 
 `--client-build` (or `BLENDKIT_CLIENT_BINARIES`) accepts a previously downloaded
 published Client bundle; otherwise the builder downloads it from GitHub.
-CI checks out both submodules recursively, installs locked dependencies and tests
-release tooling without requiring a licensed Houdini installation.
+The release workflow checks out both submodules recursively, installs locked
+dependencies and tests release tooling without requiring a licensed Houdini
+installation.
+
+### Tests and CI
 
 Run **Test Houdini integration (hython)** in VS Code to exercise the browser,
 settings, download lifecycle, ray casting and USD composition with the installed
 Houdini Python. Use a disposable scene for
 testing; importing changes the current Solaris network.
 Run `pdm run python -m unittest discover -s tests -p test_dev.py` for the
-package tooling tests, and `pdm run ruff check .` for linting.
+package tooling tests, and `pdm run ruff check .` and
+`pdm run ruff format --check .` for linting.
 
-*trg
+GitHub runners have no Houdini, so the **CI** workflow (every push to `main` and
+every pull request) runs ruff, builds the Client from the `bk_client`
+submodule, runs the package tooling tests, and runs `tests/test_houdini.py`
+without Houdini: `tests/fake_hou.py` stands in for `hou`, real USD comes from
+`usd-core` 26.5 and Qt from PySide6 6.8.3 (the versions in Houdini 22), on an
+offscreen display. Tests that build Houdini nodes are marked `@needs_houdini`
+and run only under hython. To run the same synthetic suite locally (Python 3.13,
+after `pdm run python dev.py vendor`):
+
+```powershell
+python -m pip install "PySide6==6.8.3" "usd-core==26.5"
+$env:PYTHONPATH = "houdini/scripts/python"; $env:QT_QPA_PLATFORM = "offscreen"
+python -m unittest discover -s tests -p test_houdini.py
+```
+
+Mark a new test `@needs_houdini` only when it needs real Houdini nodes or
+geometry; everything else should pass in CI.

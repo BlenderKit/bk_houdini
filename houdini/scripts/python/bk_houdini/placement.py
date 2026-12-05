@@ -430,7 +430,7 @@ class Session(QObject):
                     "assetBaseId": asset_id,
                     "file_path": str(path),
                     "download_url": url,
-                    "api_key": "",
+                    "api_key": client.api_key(),
                     "scene_uuid": str(uuid.uuid4()),
                     "index": 0,
                 },
@@ -894,7 +894,7 @@ def start(asset, source=None, item=None, *, context="solaris"):
     if _active:
         raise RuntimeError("Finish or cancel the current Blendkit placement first.")
     if asset.get("canDownload", True) == 0:
-        raise ValueError("This asset is locked. Login/purchase is not implemented yet.")
+        raise ValueError(locked_message())
     if asset.get("assetType") not in {"model", "scene", "material"}:
         raise ValueError("Only models, materials and scenes can be placed.")
     categories = {
@@ -958,6 +958,19 @@ def start(asset, source=None, item=None, *, context="solaris"):
         if not session.closing:
             session.close()
         raise
+
+
+def locked_message():
+    from . import auth
+
+    if auth.account().logged_in:
+        return (
+            "This asset is not included in your plan. Unlock it on blendkit.com "
+            "(View on Blendkit.com), then search again."
+        )
+    return (
+        "This asset requires a Blendkit account. Log in from the browser or Settings."
+    )
 
 
 def cancel():

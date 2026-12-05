@@ -1,5 +1,6 @@
 """Import converted Blendkit USD assets into Solaris or Objects."""
 
+import json
 import math
 import re
 from pathlib import Path
@@ -9,20 +10,31 @@ from pxr import Sdf, Tf, Usd, UsdGeom, UsdShade
 
 
 def _asset_metadata(path, asset):
+    from .download import RESOLUTION_BY_PATH
+
     asset = asset or {}
     name = str(asset.get("name") or asset.get("displayName") or Path(path).stem)
+    source = str(Path(path).expanduser().resolve())
+    try:
+        # Kept so the asset can be re-downloaded (e.g. at another resolution).
+        asset_data = json.dumps(asset, separators=(",", ":")) if asset else ""
+    except (TypeError, ValueError):
+        asset_data = ""
     return {
         "blendkit.asset_name": name,
         "blendkit.asset_base_id": str(asset.get("assetBaseId") or ""),
         "blendkit.asset_id": str(asset.get("id") or ""),
         "blendkit.asset_type": str(asset.get("assetType") or ""),
-        "blendkit.source_usd": str(Path(path).expanduser().resolve()),
+        "blendkit.source_usd": source,
+        "blendkit.resolution": RESOLUTION_BY_PATH.get(source, ""),
+        "blendkit.asset_data": asset_data,
     }
 
 
 def _label_asset_node(node, metadata):
     for key, value in metadata.items():
-        node.setUserData(key, value)
+        if value or key not in {"blendkit.resolution", "blendkit.asset_data"}:
+            node.setUserData(key, value)
     node.setComment(metadata["blendkit.asset_name"])
     node.setGenericFlag(hou.nodeFlag.DisplayComment, True)
 

@@ -28,6 +28,17 @@ bk_houdini.import_usd.choose_and_import(context="obj")]]></scriptCode>
         <scriptCode><![CDATA[import bk_houdini.obj_material
 bk_houdini.obj_material.restore_selected_original_materials()]]></scriptCode>
       </scriptItem>
+      <scriptItem id="h.blendkit_change_resolution">
+        <label>Change Resolution of Selected Asset...</label>
+        <scriptCode><![CDATA[import bk_houdini.scene_assets
+bk_houdini.scene_assets.change_selected_resolution()]]></scriptCode>
+      </scriptItem>
+      <separatorItem/>
+      <scriptItem id="h.blendkit_login">
+        <label>Log In / Account...</label>
+        <scriptCode><![CDATA[import bk_houdini.settings
+bk_houdini.settings.open_settings(tab="Account")]]></scriptCode>
+      </scriptItem>
     </subMenu>
   </menuBar>
 </mainMenu>

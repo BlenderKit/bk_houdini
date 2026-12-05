@@ -300,14 +300,34 @@ pdm run python dev.py release --channel stable --client-build <signed-bk_client.
 
 `--client-build` (or `BLENDKIT_CLIENT_BINARIES`) accepts a previously downloaded
 published Client bundle; otherwise the builder downloads it from GitHub.
-CI checks out both submodules recursively, installs locked dependencies and tests
-release tooling without requiring a licensed Houdini installation.
+The release workflow checks out both submodules recursively, installs locked
+dependencies and tests release tooling without requiring a licensed Houdini
+installation.
+
+### Tests and CI
 
 Run **Test Houdini integration (hython)** in VS Code to exercise the browser,
 settings, download lifecycle, ray casting and USD composition with the installed
 Houdini Python. Use a disposable scene for
 testing; importing changes the current Solaris network.
 Run `pdm run python -m unittest discover -s tests -p test_dev.py` for the
-package tooling tests, and `pdm run ruff check .` for linting.
+package tooling tests, and `pdm run ruff check .` and
+`pdm run ruff format --check .` for linting.
 
-*trg
+GitHub runners have no Houdini, so the **CI** workflow (every push to `main` and
+every pull request) runs ruff, builds the Client from the `bk_client`
+submodule, runs the package tooling tests, and runs `tests/test_houdini.py`
+without Houdini: `tests/fake_hou.py` stands in for `hou`, real USD comes from
+`usd-core` 26.5 and Qt from PySide6 6.8.3 (the versions in Houdini 22), on an
+offscreen display. Tests that build Houdini nodes are marked `@needs_houdini`
+and run only under hython. To run the same synthetic suite locally (Python 3.13,
+after `pdm run python dev.py vendor`):
+
+```powershell
+python -m pip install "PySide6==6.8.3" "usd-core==26.5"
+$env:PYTHONPATH = "houdini/scripts/python"; $env:QT_QPA_PLATFORM = "offscreen"
+python -m unittest discover -s tests -p test_houdini.py
+```
+
+Mark a new test `@needs_houdini` only when it needs real Houdini nodes or
+geometry; everything else should pass in CI.

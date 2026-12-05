@@ -1,7 +1,13 @@
-"""Integration tests; run with Houdini's hython."""
+"""Integration tests.
+
+Run with Houdini's hython for the full suite. Without Houdini (CI), ``hou``
+is replaced by ``fake_hou`` and the tests that build Houdini nodes are
+skipped; the rest run against real USD (``usd-core``) and PySide6.
+"""
 
 import io
 import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -9,7 +15,17 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-import hou
+try:
+    import hou
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import fake_hou as hou
+
+    sys.modules["hou"] = hou
+
+REAL_HOUDINI = not getattr(hou, "IS_FAKE", False)
+needs_houdini = unittest.skipUnless(REAL_HOUDINI, "needs Houdini (run with hython)")
+
 from bk_houdini.bk_proxor import prx_format
 from bk_houdini.import_usd import import_usd
 from pxr import Sdf, Usd, UsdGeom, UsdShade
@@ -72,6 +88,7 @@ class ImportUsdTests(unittest.TestCase):
             preview = prx_format.read_prx(path)
             self.assertEqual(len(preview["data"]["line"]["pos"]), 2)
 
+    @needs_houdini
     def test_reference_composes_and_preserves_existing_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "asset.usda")
@@ -109,6 +126,7 @@ class ImportUsdTests(unittest.TestCase):
             finally:
                 parent.destroy()
 
+    @needs_houdini
     def test_missing_file_does_not_create_node(self):
         stage = hou.node("/stage")
         before = len(stage.children())
@@ -116,6 +134,7 @@ class ImportUsdTests(unittest.TestCase):
             import_usd("missing.usd")
         self.assertEqual(len(stage.children()), before)
 
+    @needs_houdini
     def test_invalid_usd_does_not_leave_a_node(self):
         stage = hou.node("/stage")
         before = len(stage.children())
@@ -126,6 +145,7 @@ class ImportUsdTests(unittest.TestCase):
                 import_usd(str(path))
         self.assertEqual(len(stage.children()), before)
 
+    @needs_houdini
     def test_asset_named_nodes_unique_usd_roots_and_persistent_identity(self):
         from bk_houdini.import_usd import place_usd
         from pxr import Tf
@@ -191,6 +211,7 @@ class ImportUsdTests(unittest.TestCase):
                 restored.destroy()
                 parent.destroy()
 
+    @needs_houdini
     def test_solaris_asset_merge_preserves_base_transforms_reload_and_rollback(self):
         from bk_houdini.import_usd import place_usd
         from pxr import Gf
@@ -268,6 +289,7 @@ class ImportUsdTests(unittest.TestCase):
                 restored.destroy()
                 parent.destroy()
 
+    @needs_houdini
     def test_obj_packed_usd_assets_are_independent_and_preserve_axes_units_identity(
         self,
     ):
@@ -351,6 +373,7 @@ class ImportUsdTests(unittest.TestCase):
                 restored.destroy()
                 parent.destroy()
 
+    @needs_houdini
     def test_obj_import_errors_do_not_leave_objects_or_change_existing_geometry(self):
         from bk_houdini.import_usd import place_obj_usd
 
@@ -390,6 +413,7 @@ class ImportUsdTests(unittest.TestCase):
         finally:
             parent.destroy()
 
+    @needs_houdini
     def test_manual_usd_import_defaults_to_solaris_with_explicit_obj_action(self):
         from bk_houdini import import_usd as importer
 
@@ -479,6 +503,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.addCleanup(obj.destroy)
         return obj
 
+    @needs_houdini
     def test_obj_import_defaults_to_original_materials_and_setting_keeps_packed(self):
         from bk_houdini import obj_material, settings
         from bk_houdini.import_usd import place_obj_usd
@@ -524,6 +549,7 @@ class ObjMaterialTests(unittest.TestCase):
             self.assertTrue(obj_material.requires_unpack(packed))
             self.assertEqual(packed.displayNode().type().name(), "xform")
 
+    @needs_houdini
     def test_default_obj_unpack_handles_unbound_and_all_unsupported_materials(self):
         from bk_houdini import obj_material, settings
         from bk_houdini.import_usd import place_obj_usd
@@ -556,6 +582,7 @@ class ObjMaterialTests(unittest.TestCase):
                 )
         self.assertEqual(hou.node("/mat").children(), baseline)
 
+    @needs_houdini
     def test_restore_original_subset_bindings_after_override_and_separate_branches(
         self,
     ):
@@ -621,6 +648,7 @@ class ObjMaterialTests(unittest.TestCase):
             )
             self.assertEqual(node.userData("blendkit.usd_material_path"), path)
 
+    @needs_houdini
     def test_original_restore_consent_provenance_and_rollback(self):
         from bk_houdini import obj_material
 
@@ -663,6 +691,7 @@ class ObjMaterialTests(unittest.TestCase):
         with self.assertRaisesRegex(FileNotFoundError, "Original USD"):
             obj_material.restore_original_materials(obj)
 
+    @needs_houdini
     def test_original_restore_preserves_obj_fallback_only_on_unsupported_parts(self):
         from bk_houdini import obj_material
 
@@ -691,6 +720,7 @@ class ObjMaterialTests(unittest.TestCase):
             self.assertEqual(prim.stringAttribValue("shop_materialpath"), expected)
         self.assertEqual(obj.parm("shop_materialpath").eval(), "")
 
+    @needs_houdini
     def test_original_restore_all_unsupported_and_selected_action_cancel_report(self):
         from bk_houdini import obj_material
 
@@ -736,6 +766,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.assertEqual(obj.children(), children)
         self.assertEqual(hou.node("/mat").children(), shaders)
 
+    @needs_houdini
     def test_material_report_is_non_modal_persistent_and_replaces_stale_notes(self):
         from bk_houdini import obj_material
 
@@ -777,6 +808,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.assertIsNone(self.obj.userData("blendkit.obj_material_report"))
         self.assertIsNone(self.obj.userData("blendkit.obj_material_summary"))
 
+    @needs_houdini
     def test_native_shader_textures_channels_interfaces_and_model_identity(self):
         from bk_houdini import obj_material
 
@@ -878,6 +910,7 @@ class ObjMaterialTests(unittest.TestCase):
             uv.geometry().intrinsicValue("primitivecount"),
         )
 
+    @needs_houdini
     def test_errors_preserve_assignment_flags_and_leave_no_orphans(self):
         from bk_houdini import obj_material
 
@@ -959,6 +992,7 @@ class ObjMaterialTests(unittest.TestCase):
         self.assertEqual(self.obj.displayNode(), self.source)
         self.assertEqual(self.obj.renderNode(), self.source)
 
+    @needs_houdini
     def test_packed_consent_separate_render_branch_and_replaced_target(self):
         from bk_houdini import obj_material
 
@@ -1003,6 +1037,7 @@ class ObjMaterialTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not editable"):
             obj_material.assign_material(str(self.path), self.obj)
 
+    @needs_houdini
     def test_material_hover_consent_download_and_completion_routing(self):
         from bk_houdini import placement
 
@@ -1112,6 +1147,7 @@ class ObjMaterialTests(unittest.TestCase):
         session.timer.start()
         return session, job
 
+    @needs_houdini
     def test_material_confirmation_handles_real_nested_qt_drag_events(self):
         from bk_houdini import placement
 
@@ -1147,6 +1183,7 @@ class ObjMaterialTests(unittest.TestCase):
         job.start.assert_called_once()
         job.cancel.assert_not_called()
 
+    @needs_houdini
     def test_closed_session_during_confirmation_never_starts_download(self):
         session, job = self._material_drag_session()
         ui = Mock()
@@ -1935,6 +1972,7 @@ class PlacementTests(unittest.TestCase):
             self.assertIn("Settings > Files", failures[0])
             bridge.operation_requested.emit.assert_not_called()
 
+    @needs_houdini
     def test_obj_context_registers_native_state_with_explicit_solaris_selection(
         self,
     ):
@@ -1980,6 +2018,7 @@ class PlacementTests(unittest.TestCase):
                 ),
             )
 
+    @needs_houdini
     def test_obj_raycast_uses_world_transforms_and_invalidates_collision_cache(self):
         from bk_houdini import placement
 
@@ -2031,6 +2070,7 @@ class PlacementTests(unittest.TestCase):
         finally:
             obj.destroy()
 
+    @needs_houdini
     def test_empty_obj_viewport_uses_ground_without_lop_only_query(self):
         from bk_houdini import placement
 
@@ -2052,6 +2092,7 @@ class PlacementTests(unittest.TestCase):
             self.assertFalse(session.valid)
         viewport.queryWorldPositionAndNormal.assert_not_called()
 
+    @needs_houdini
     def test_finished_placement_routes_to_obj_without_solaris_nodes(self):
         from bk_houdini import placement
 
@@ -2167,6 +2208,7 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 2)
         download._blender_version.cache_clear()
 
+    @needs_houdini
     def test_bbox_and_proxor_match_solaris_units_and_axes(self):
         from bk_houdini import placement
 
@@ -2197,6 +2239,7 @@ class PlacementTests(unittest.TestCase):
                 arrow.boundingBox().maxvec()[2], mesh.boundingBox().maxvec()[2]
             )
 
+    @needs_houdini
     def test_preview_progress_uses_bbox_side_fill_and_proxor_green_reveal(self):
         from bk_houdini import placement
 
@@ -2263,6 +2306,7 @@ class PlacementTests(unittest.TestCase):
         _, flat_mesh = placement.proxor_progress_geometry(hou.Geometry(), flat, 0)
         self.assertEqual(flat_mesh.pointFloatAttribValues("Alpha"), (1, 1, 1))
 
+    @needs_houdini
     def test_preview_progress_preserves_transform_and_ignores_repeated_or_closed_updates(
         self,
     ):
@@ -2285,6 +2329,7 @@ class PlacementTests(unittest.TestCase):
             drawable.setTransform.assert_called_once_with(transform)
             drawable.show.assert_called_once_with(True)
 
+    @needs_houdini
     def test_surface_pick_and_ground_fallback(self):
         from bk_houdini.placement import pick_surface
 
@@ -2306,6 +2351,7 @@ class PlacementTests(unittest.TestCase):
         viewport.mapToWorld.return_value = (hou.Vector3(1, 0, 0), hou.Vector3(2, 4, 3))
         self.assertFalse(pick_surface(None, viewport, 10, 20)[2])
 
+    @needs_houdini
     def test_transformed_left_handed_mesh_collision_and_invalid_topology(self):
         from bk_houdini.placement import pick_surface, usd_collision_geometry
         from pxr import Gf
@@ -2441,6 +2487,7 @@ class PlacementTests(unittest.TestCase):
                 session.job.cancel.assert_called_once()
                 session.lines.enable.assert_called_once_with(False)
 
+    @needs_houdini
     def test_place_usd_converts_axes_units_and_aligns_to_surface(self):
         from bk_houdini.import_usd import place_usd
         from pxr import Gf
@@ -2626,6 +2673,7 @@ class PlacementTests(unittest.TestCase):
             self.assertFalse(download._discard_stale_export(usd))
             self.assertTrue(usd.is_file())
 
+    @needs_houdini
     def test_material_placement_binds_only_picked_prim_and_rolls_back_missing_target(
         self,
     ):
@@ -3157,6 +3205,7 @@ class BlenderParityTests(unittest.TestCase):
 
     # Scene assets / HDRIs -----------------------------------------------------
 
+    @needs_houdini
     def test_hdri_download_skips_conversion_and_reuses_existing_import(self):
         from bk_houdini import download, hdri, scene_assets, settings
 
@@ -3228,6 +3277,7 @@ class BlenderParityTests(unittest.TestCase):
         finally:
             envlight.destroy()
 
+    @needs_houdini
     def test_usage_reports_and_resolution_swap(self):
         from bk_houdini import scene_assets
         from bk_houdini.import_usd import import_usd

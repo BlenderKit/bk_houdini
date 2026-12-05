@@ -1,4 +1,20 @@
-# Blendkit for Houdini (proof of concept)
+<div align="center">
+  <img src="/houdini/scripts/python/bk_houdini/data/icons/blendkit_logo.png" alt="Logo" width="100" height="100"/>
+  <h3 align="center">Blendkit for Houdini</h3>
+
+  Asset search, download and drag&drop directly inside Houdini 22 (Solaris and Objects).
+
+  ![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/blenderkit/bk_houdini/total?color=blue)
+  ![GitHub Downloads (all assets, latest release)](https://img.shields.io/github/downloads/blenderkit/bk_houdini/latest/total?color=blue)
+  [![GitHub Release](https://img.shields.io/github/v/release/blenderkit/bk_houdini?color=green)](https://github.com/BlenderKit/bk_houdini/releases/latest)
+  [![Project license](https://img.shields.io/github/license/blenderkit/bk_houdini.svg?color=orange)](LICENSE)
+  </br>
+  ![GitHub commit activity](https://img.shields.io/github/commit-activity/y/blenderkit/bk_houdini?color=blue)
+  ![GitHub branch check runs](https://img.shields.io/github/check-runs/blenderkit/bk_houdini/main?color=green)
+
+</div>
+
+> **Status:** soft alpha.
 
 This is an early Houdini 22+ integration. **Solaris USD/MaterialX is the default
 and recommended workflow.** Objects is a basic alternative for packed-USD
@@ -272,7 +288,7 @@ editors that save by replacing files still work. Restart Houdini after registeri
 
 `python dev.py build` creates `out/blendkit-houdini-poc.zip`. Extract both
 `blendkit.json` and the `blendkit` directory into the Houdini user preferences
-`packages` directory and restart Houdini. The proof-of-concept archive includes
+`packages` directory and restart Houdini. The archive includes
 the locally built Client for the build host only, not Blender conversion tools.
 
 ### Releases

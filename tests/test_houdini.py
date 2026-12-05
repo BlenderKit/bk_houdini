@@ -71,6 +71,17 @@ def setUpModule():
 
 
 def tearDownModule():
+    from bk_houdini import client
+
+    # A Client bridge stops its worker thread on QApplication.aboutToQuit,
+    # which never fires in a test run; a QThread still running when Python
+    # exits aborts the process (and fails CI) after all tests passed.
+    app = QApplication.instance()
+    if app is not None:
+        for bridge in app.findChildren(client.ClientBridge):
+            bridge.thread.quit()
+            bridge.thread.wait()
+    client._bridge = None
     for active in reversed(_SESSION_PATCHES):
         active.stop()
     _SESSION_DIRECTORY.cleanup()

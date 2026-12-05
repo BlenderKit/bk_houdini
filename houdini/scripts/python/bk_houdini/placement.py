@@ -1,4 +1,4 @@
-"""Solaris placement with GPU guide geometry and viewport surface picking."""
+"""Objects/Solaris placement with GPU guides and viewport surface picking."""
 
 import itertools
 import logging
@@ -14,7 +14,7 @@ from qtpy.QtCore import QEvent, QObject, Qt, QTimer
 from qtpy.QtGui import QCursor
 from qtpy.QtWidgets import QApplication
 
-from . import client, settings
+from . import client, obj_material, settings
 from .bk_proxor import prx_format
 from .bk_proxor._maya.draw import (
     prx_to_arrow_segments,
@@ -22,10 +22,16 @@ from .bk_proxor._maya.draw import (
     prx_to_mesh_triangles,
 )
 from .download import AssetDownload, resolve_blender_executable
-from .import_usd import place_usd, placement_transform
+from .import_usd import (
+    obj_meters_per_unit,
+    place_obj_usd,
+    place_usd,
+    placement_transform,
+)
 
 LOG = logging.getLogger(__name__)
 STATE_NAME = "blendkit_placement"
+OBJ_STATE_NAME = "blendkit_placement_obj"
 _registered = False
 _active = None
 BLENDKIT_GREEN = (0.0, 1.0, 0.0)
@@ -265,18 +271,28 @@ def usd_collision_geometry(prim, time):
     return geometry
 
 
-def pick_surface(viewer, viewport, x, y, geometry=None):
+def obj_collision_geometry(source, transform):
+    geometry = hou.Geometry()
+    verb = hou.sopNodeTypeCategory().nodeVerb("unpack")
+    verb.setParms({"limit_iterations": False, "convertpolysoup": True})
+    verb.execute(geometry, [source])
+    geometry.transform(transform)
+    return geometry
+
+
+def pick_surface(viewer, viewport, x, y, geometry=None, *, use_viewport_query=True):
     if geometry is not None:
         direction, origin = viewport.mapToWorld(x, y)
         position, normal, uvw = hou.Vector3(), hou.Vector3(), hou.Vector3()
         hit = geometry.intersect(origin, direction, position, normal, uvw) >= 0
         if hit:
             return position, normal.normalized(), True
-    position, normal, hit = viewport.queryWorldPositionAndNormal(x, y)
-    if hit:
-        direction = hou.Vector3(normal)
-        if direction.length() > 1e-8:
-            return hou.Vector3(position), direction.normalized(), True
+    if use_viewport_query:
+        position, normal, hit = viewport.queryWorldPositionAndNormal(int(x), int(y))
+        if hit:
+            direction = hou.Vector3(normal)
+            if direction.length() > 1e-8:
+                return hou.Vector3(position), direction.normalized(), True
     direction, origin = viewport.mapToWorld(x, y)
     if abs(direction[1]) > 1e-8:
         distance = -origin[1] / direction[1]
@@ -291,6 +307,10 @@ class Session(QObject):
         self.asset = asset
         self.viewer = viewer
         self.parent_node = viewer.pwd()
+        self.is_solaris = (
+            self.parent_node.childTypeCategory() == hou.lopNodeTypeCategory()
+        )
+        self.state_name = STATE_NAME if self.is_solaris else OBJ_STATE_NAME
         self.previous_state = viewer.currentState()
         self.prefs = prefs
         self.token = "blendkit_" + uuid.uuid4().hex
@@ -300,20 +320,26 @@ class Session(QObject):
         self.yaw = 0.0
         self.valid = False
         self.dropped = False
+        self.drop_pending = False
         self.closing = False
         self.closed = False
         self.dragging = False
         self.cursor_set = False
         self.material_target = ""
+        self.material_target_id = None
+        self.material_unpack_allowed = False
         self.collider_key = None
         self.collider = None
         self.is_material = asset["assetType"] == "material"
-        previous = self.parent_node.displayNode()
-        self.units = (
-            UsdGeom.GetStageMetersPerUnit(previous.stage()) if previous else 1.0
-        )
+        previous = self.parent_node.displayNode() if self.is_solaris else None
+        if self.is_solaris:
+            self.units = (
+                UsdGeom.GetStageMetersPerUnit(previous.stage()) if previous else 1.0
+            )
+        else:
+            self.units = obj_meters_per_unit()
         if not math.isfinite(self.units) or self.units <= 0:
-            raise ValueError("The Solaris stage requires a positive metersPerUnit.")
+            raise ValueError("Placement requires a positive scene unit length.")
         if previous and UsdGeom.GetStageUpAxis(previous.stage()) != "Y":
             raise ValueError("This placement state requires a Y-up Solaris stage.")
         bounds = (
@@ -337,6 +363,7 @@ class Session(QObject):
         )
         self.arrow.setDisplayMode(hou.drawableDisplayMode.WireframeMode)
         self.arrow.setUseWireframeColor(False)
+        self.arrow.setXray(True)
         for drawable in (self.lines, self.mesh, self.arrow):
             # Placement previews must remain visible when Node Guides are disabled.
             drawable.setIsControl(False)
@@ -361,7 +388,7 @@ class Session(QObject):
         )
 
     def begin(self, dragging):
-        self.viewer.setCurrentState(STATE_NAME)
+        self.viewer.setCurrentState(self.state_name)
         self.lines.enable(True)
         self.mesh.enable(True)
         self.arrow.enable(True)
@@ -417,6 +444,8 @@ class Session(QObject):
             self.arrow.setGeometry(_colored_geometry(arrow, BLENDKIT_GREEN))
             self.mesh.setOutlineColor(hou.Color(BLENDKIT_GREEN))
             self.mesh.setDrawOutline(True)
+            # OBJ selection outlines must not absorb the preview's silhouette.
+            self.mesh.setSeparateOutline(not self.is_solaris)
             self.proxor_loaded = True
             self._refresh_preview()
         except (
@@ -476,13 +505,16 @@ class Session(QObject):
         try:
             self._update_surface(viewport, x, y)
         except hou.ObjectWasDeleted:
-            LOG.warning("The Solaris placement viewer or network was closed.")
+            LOG.warning("The placement viewer or network was closed.")
             self.close(restore=False)
         except (ValueError, TypeError, IndexError, RuntimeError, hou.Error) as exc:
-            LOG.exception("Could not update Solaris placement.")
+            LOG.exception("Could not update placement.")
             self.fail(f"Could not pick a placement surface: {exc}")
 
     def _update_surface(self, viewport, x, y):
+        if not self.is_solaris:
+            self._update_obj_surface(viewport, x, y)
+            return
         offset = viewport.geometry()
         _, self.material_target = self.viewer.locateSceneGraphPrim(
             int(x + offset[0]), int(y + offset[1])
@@ -518,18 +550,61 @@ class Session(QObject):
             )
         self._update_guides()
 
+    def _update_obj_surface(self, viewport, x, y):
+        obj = viewport.queryNodeAtPixel(int(x), int(y))
+        sop = obj.displayNode() if isinstance(obj, hou.ObjNode) else None
+        if self.is_material:
+            self.material_target, self.material_target_id = "", None
+            self.valid = False
+            if isinstance(sop, hou.SopNode):
+                try:
+                    obj_material.validate_target(obj)
+                except ValueError as exc:
+                    self.message(str(exc))
+                else:
+                    self.material_target, self.material_target_id = (
+                        obj.path(),
+                        obj.sessionId(),
+                    )
+                    self.valid = True
+                    self.message(
+                        f"Assign basic OBJ material to {obj.path()}. Solaris is recommended."
+                    )
+            else:
+                self.message(
+                    "Point at a Geometry OBJ to assign a basic material. Solaris is recommended."
+                )
+            self._update_guides()
+            return
+        if isinstance(sop, hou.SopNode):
+            geometry = sop.geometry()
+            transform = obj.worldTransform()
+            key = (sop.sessionId(), sop.cookCount(), hou.frame(), transform.asTuple())
+            if key != self.collider_key:
+                self.collider = obj_collision_geometry(geometry, transform)
+                self.collider_key = key
+        else:
+            self.collider, self.collider_key = None, None
+        # queryWorldPositionAndNormal is only available in the LOP viewer context.
+        self.position, self.normal, self.valid = pick_surface(
+            self.viewer, viewport, x, y, self.collider, use_viewport_query=False
+        )
+        self._update_guides()
+
     def _poll_cursor(self):
+        if self.closed or self.drop_pending:
+            return
         try:
             self._update_cursor()
         except hou.ObjectWasDeleted:
-            LOG.warning("The Solaris placement viewer was closed.")
+            LOG.warning("The placement viewer was closed.")
             self.close(restore=False)
         except (OSError, ValueError, RuntimeError, hou.Error) as exc:
             LOG.exception("Could not update the placement cursor.")
             self.fail(str(exc))
 
     def _update_cursor(self):
-        if self.closed or self.dropped:
+        if self.closed or self.dropped or self.drop_pending:
             return
         rectangle = self.viewer.qtScreenGeometry()
         cursor_x, cursor_y = cursor_position()
@@ -551,6 +626,8 @@ class Session(QObject):
         self._check_release()
 
     def _check_release(self):
+        if self.closed or self.drop_pending:
+            return
         if sys.platform == "win32":
             import ctypes
 
@@ -562,7 +639,7 @@ class Session(QObject):
                 self.close()
 
     def eventFilter(self, watched, event):
-        if not self.dragging or self.closing:
+        if not self.dragging or self.closing or self.drop_pending:
             return False
         if (
             event.type() == QEvent.MouseButtonRelease
@@ -607,42 +684,106 @@ class Session(QObject):
         self.viewer.curViewport().draw()
 
     def drop(self):
-        if self.closed or self.closing or self.dropped or not self.valid:
+        if (
+            self.closed
+            or self.closing
+            or self.dropped
+            or self.drop_pending
+            or not self.valid
+        ):
             return False
-        self.timer.stop()
-        if self.dragging:
-            QApplication.instance().removeEventFilter(self)
-            self.dragging = False
-        if self.cursor_set:
-            QApplication.restoreOverrideCursor()
-            self.cursor_set = False
-        self.dropped = True
-        self.job.start()
-        return True
+        self.drop_pending = True
+        try:
+            # Modal dialogs run Qt events; detach drag input before showing one.
+            self.timer.stop()
+            if self.dragging:
+                QApplication.instance().removeEventFilter(self)
+                self.dragging = False
+            if self.cursor_set:
+                QApplication.restoreOverrideCursor()
+                self.cursor_set = False
+            if self.is_material and not self.is_solaris:
+                try:
+                    target = hou.node(self.material_target)
+                    obj_material.validate_target(target, self.material_target_id)
+                    needs_unpack = obj_material.requires_unpack(target)
+                    if needs_unpack:
+                        choice = hou.ui.displayMessage(
+                            "Basic OBJ material assignment requires unpacking this object's "
+                            "packed geometry.\n\nThis adds Unpack and Material SOPs; "
+                            "the original SOPs and downloaded USD are preserved. "
+                            "Unpacked geometry uses more memory. Solaris is recommended "
+                            "for full USD/MaterialX fidelity.\n\nUnpack and assign this material?",
+                            buttons=("Unpack and Assign", "Cancel"),
+                            default_choice=1,
+                            close_choice=1,
+                            severity=hou.severityType.Warning,
+                            title="Blendkit - Basic OBJ Material",
+                        )
+                        if choice != 0 or self.closed or self.closing:
+                            return False
+                        obj_material.validate_target(
+                            hou.node(self.material_target), self.material_target_id
+                        )
+                    self.material_unpack_allowed = needs_unpack
+                except (ValueError, RuntimeError, hou.Error) as exc:
+                    self.fail(str(exc))
+                    return False
+            if self.closed or self.closing:
+                return False
+            self.dropped = True
+            self.job.start()
+            return True
+        finally:
+            self.drop_pending = False
 
     def _finished(self, path):
         if self.closed:
             return
         self.closing = True
+        restore_state = False
         try:
+            restore_state = self.viewer.currentState() == self.state_name
             with hou.undos.group("Place Blendkit asset"):
-                place_usd(
-                    path,
-                    self.parent_node,
-                    tuple(self.position),
-                    tuple(self.normal),
-                    self.yaw,
-                    self.material_target if self.is_material else "",
-                    asset=self.asset,
-                )
-            self.message("Imported.")
+                if self.is_solaris:
+                    place_usd(
+                        path,
+                        self.parent_node,
+                        tuple(self.position),
+                        tuple(self.normal),
+                        self.yaw,
+                        self.material_target if self.is_material else "",
+                        asset=self.asset,
+                    )
+                elif self.is_material:
+                    obj_material.assign_material(
+                        path,
+                        hou.node(self.material_target),
+                        asset=self.asset,
+                        expected_session_id=self.material_target_id,
+                        allow_unpack=self.material_unpack_allowed,
+                    )
+                else:
+                    place_obj_usd(
+                        path,
+                        self.parent_node,
+                        tuple(self.position),
+                        tuple(self.normal),
+                        self.yaw,
+                        asset=self.asset,
+                    )
+            self.message(
+                "Assigned basic OBJ material. Solaris is recommended."
+                if self.is_material and not self.is_solaris
+                else "Imported."
+            )
         except (OSError, ValueError, RuntimeError, hou.Error) as exc:
             self.message(f"Import failed: {exc}")
             hou.ui.displayMessage(
                 f"Blendkit import failed: {exc}", severity=hou.severityType.Error
             )
         finally:
-            self.close()
+            self.close(force_restore=restore_state)
 
     def fail(self, message):
         self.message(f"Placement failed: {message}")
@@ -651,7 +792,7 @@ class Session(QObject):
             f"Blendkit placement failed: {message}", severity=hou.severityType.Error
         )
 
-    def close(self, restore=True):
+    def close(self, restore=True, *, force_restore=False):
         global _active
         if self.closed:
             return
@@ -670,7 +811,9 @@ class Session(QObject):
             for drawable in (self.lines, self.mesh, self.arrow):
                 drawable.show(False)
                 drawable.enable(False)
-            if restore and self.viewer.currentState() == STATE_NAME:
+            if restore and (
+                force_restore or self.viewer.currentState() == self.state_name
+            ):
                 self.viewer.setCurrentState(self.previous_state)
             self.viewer.curViewport().draw()
         except hou.ObjectWasDeleted:
@@ -697,6 +840,8 @@ class State:
         session = self._session()
         if not session:
             return False
+        if session.drop_pending:
+            return True
         event = kwargs["ui_event"]
         if event.device().isRightButton() and event.reason() in {
             hou.uiEventReason.Start,
@@ -720,7 +865,7 @@ class State:
 
     def onMouseWheelEvent(self, kwargs):
         session = self._session()
-        if session and not session.dropped:
+        if session and not session.dropped and not session.drop_pending:
             session.yaw += kwargs["ui_event"].device().mouseWheel() * 15
             session._update_guides()
             return True
@@ -728,7 +873,11 @@ class State:
 
     def onKeyEvent(self, kwargs):
         session = self._session()
-        if session and kwargs["ui_event"].device().keyString() == "Esc":
+        if (
+            session
+            and not session.drop_pending
+            and kwargs["ui_event"].device().keyString() == "Esc"
+        ):
             session.message("Cancelled.")
             session.close()
             return True
@@ -740,7 +889,7 @@ class State:
             session.close(restore=False)
 
 
-def start(asset, source=None, item=None):
+def start(asset, source=None, item=None, *, context="solaris"):
     global _active, _registered
     if _active:
         raise RuntimeError("Finish or cancel the current Blendkit placement first.")
@@ -748,33 +897,54 @@ def start(asset, source=None, item=None):
         raise ValueError("This asset is locked. Login/purchase is not implemented yet.")
     if asset.get("assetType") not in {"model", "scene", "material"}:
         raise ValueError("Only models, materials and scenes can be placed.")
+    categories = {
+        "solaris": hou.lopNodeTypeCategory(),
+        "obj": hou.objNodeTypeCategory(),
+    }
+    if context is not None and context not in categories:
+        raise ValueError("Placement context must be 'solaris' or 'obj'.")
     viewers = [
         pane
         for pane in hou.ui.curDesktop().currentPaneTabs()
         if pane.type() == hou.paneTabType.SceneViewer
     ]
     if not viewers:
-        raise RuntimeError("Open a Solaris scene viewer before placing an asset.")
+        raise RuntimeError(
+            "Open an Objects or Solaris scene viewer before placing an asset."
+        )
     viewer = next(
         (
             view
             for view in viewers
-            if view.pwd().childTypeCategory() == hou.lopNodeTypeCategory()
+            if view.pwd().childTypeCategory()
+            in (categories.values() if context is None else (categories[context],))
         ),
         None,
     )
     if viewer is None:
+        if context is not None:
+            label = (
+                "Solaris (/stage, recommended)"
+                if context == "solaris"
+                else "Objects (/obj, basic)"
+            )
+            raise RuntimeError(
+                f"Switch an open scene viewer to {label} before placing this asset."
+            )
         raise RuntimeError(
-            "Switch the scene viewer to Solaris (/stage) before placing an asset."
+            "Switch the scene viewer to Objects (/obj) or Solaris (/stage) "
+            "before placing an asset. SOP-level placement is not supported yet."
         )
     prefs = settings.load()
     blender_exe = resolve_blender_executable(prefs)
     if not _registered:
-        template = hou.ViewerStateTemplate(
-            STATE_NAME, "Place Blendkit Asset", hou.lopNodeTypeCategory()
-        )
-        template.bindFactory(State)
-        hou.ui.registerViewerState(template)
+        for name, category in (
+            (STATE_NAME, hou.lopNodeTypeCategory()),
+            (OBJ_STATE_NAME, hou.objNodeTypeCategory()),
+        ):
+            template = hou.ViewerStateTemplate(name, "Place Blendkit Asset", category)
+            template.bindFactory(State)
+            hou.ui.registerViewerState(template)
         _registered = True
     session = Session(asset, viewer, prefs, blender_exe)
     _active = session

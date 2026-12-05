@@ -12,12 +12,22 @@ from urllib.parse import parse_qs, urlsplit
 import hou
 from bk_houdini.bk_proxor import prx_format
 from bk_houdini.import_usd import import_usd
-from pxr import Usd, UsdGeom, UsdShade
+from pxr import Sdf, Usd, UsdGeom, UsdShade
 from qtpy import API_NAME
-from qtpy.QtCore import QEvent, QObject, QPoint, QPointF, Qt, Signal
-from qtpy.QtGui import QColor, QMouseEvent, QPixmap
+from qtpy.QtCore import (
+    QEvent,
+    QEventLoop,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    Qt,
+    QTimer,
+    Signal,
+)
+from qtpy.QtGui import QAction, QColor, QImage, QMouseEvent, QPixmap
 from qtpy.QtTest import QTest
-from qtpy.QtWidgets import QApplication
+from qtpy.QtWidgets import QApplication, QDialog, QPushButton, QWidget
 
 
 class ImportUsdTests(unittest.TestCase):
@@ -43,17 +53,22 @@ class ImportUsdTests(unittest.TestCase):
             asset.SetDefaultPrim(root)
             asset.GetRootLayer().Save()
 
-            first = import_usd(path)
-            second = import_usd(path)
+            parent = hou.node("/stage").createNode("subnet")
+            first = import_usd(path, parent)
+            second = import_usd(path, parent)
             try:
-                self.assertEqual(second.input(0), first)
+                merge = parent.displayNode()
+                self.assertEqual(merge.type().name(), "merge")
+                self.assertEqual(merge.inputs(), (first, second))
+                self.assertEqual(first.inputs(), ())
+                self.assertEqual(second.inputs(), ())
                 self.assertTrue(
-                    second.stage().GetPrimAtPath("/Blendkit/blendkit_asset/Cube")
+                    merge.stage().GetPrimAtPath("/Blendkit/blendkit_asset/Cube")
                 )
                 self.assertTrue(
-                    second.stage().GetPrimAtPath("/Blendkit/blendkit_asset1/Cube")
+                    merge.stage().GetPrimAtPath("/Blendkit/blendkit_asset1/Cube")
                 )
-                material = second.stage().GetPrimAtPath(
+                material = merge.stage().GetPrimAtPath(
                     "/Blendkit/blendkit_asset/Materials/Surface"
                 )
                 self.assertEqual(
@@ -62,8 +77,7 @@ class ImportUsdTests(unittest.TestCase):
                 )
                 self.assertEqual(second.errors(), ())
             finally:
-                second.destroy()
-                first.destroy()
+                parent.destroy()
 
     def test_missing_file_does_not_create_node(self):
         stage = hou.node("/stage")
@@ -117,7 +131,9 @@ class ImportUsdTests(unittest.TestCase):
                 self.assertEqual(first.parm("primpattern").eval(), first_root)
                 self.assertEqual(second.parm("primpattern").eval(), second_root)
                 for root_path in (first_root, second_root):
-                    self.assertTrue(second.stage().GetPrimAtPath(root_path + "/Cube"))
+                    self.assertTrue(
+                        parent.displayNode().stage().GetPrimAtPath(root_path + "/Cube")
+                    )
                 for node in (reference, first, other_reference, second):
                     self.assertEqual(node.comment(), asset["name"])
                     self.assertTrue(node.isGenericFlagSet(hou.nodeFlag.DisplayComment))
@@ -145,11 +161,1178 @@ class ImportUsdTests(unittest.TestCase):
                 restored.destroy()
                 parent.destroy()
 
+    def test_solaris_asset_merge_preserves_base_transforms_reload_and_rollback(self):
+        from bk_houdini.import_usd import place_usd
+        from pxr import Gf
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "asset.usda"
+            source = Usd.Stage.CreateNew(str(path))
+            root = UsdGeom.Xform.Define(source, "/Asset")
+            UsdGeom.Cube.Define(source, "/Asset/Cube")
+            source.SetDefaultPrim(root.GetPrim())
+            UsdGeom.SetStageMetersPerUnit(source, 1)
+            UsdGeom.SetStageUpAxis(source, "Y")
+            source.GetRootLayer().Save()
+            parent = hou.node("/stage").createNode("subnet")
+            restored = hou.node("/stage").createNode("subnet")
+            try:
+                base = parent.createNode("reference", "existing_scene")
+                base.parm("filepath1").set(str(path))
+                base.parm("primpath1").set("/Existing")
+                base.setComment("User scene")
+                configuration = parent.createNode("configurelayer", "scene_units")
+                configuration.setInput(0, base)
+                configuration.parm("setupaxis").set(True)
+                configuration.parm("upaxis").set("z")
+                configuration.parm("setmetersperunit").set(True)
+                configuration.parm("metersperunit").set(0.1)
+                configuration.setDisplayFlag(True)
+                first = place_usd(str(path), parent, position=(1, 2, 3))
+                merge = parent.displayNode()
+                second = place_usd(str(path), parent, position=(7, 8, 9))
+                self.assertEqual(parent.displayNode(), merge)
+                self.assertEqual(merge.inputs(), (configuration, first, second))
+                self.assertEqual(base.inputs(), ())
+                self.assertEqual(base.comment(), "User scene")
+                stage = merge.stage()
+                self.assertEqual(UsdGeom.GetStageUpAxis(stage), "Z")
+                self.assertEqual(UsdGeom.GetStageMetersPerUnit(stage), 0.1)
+                self.assertTrue(stage.GetPrimAtPath("/Existing/Cube"))
+                for branch, position in ((first, (1, 2, 3)), (second, (7, 8, 9))):
+                    reference = branch.input(0)
+                    self.assertEqual(reference.inputs(), ())
+                    prim = stage.GetPrimAtPath(reference.parm("primpath1").eval())
+                    matrix = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(
+                        Usd.TimeCode.Default()
+                    )
+                    self.assertEqual(matrix.Transform(Gf.Vec3d(0)), Gf.Vec3d(position))
+                    for actual, expected in zip(
+                        matrix.Transform(Gf.Vec3d(0, 1, 0)),
+                        Gf.Vec3d(position) + Gf.Vec3d(0, 0, 10),
+                    ):
+                        self.assertAlmostEqual(actual, expected, places=5)
+                saved = str(Path(directory) / "asset_tree.cpio")
+                parent.saveItemsToFile(parent.children(), saved)
+                restored.loadItemsFromFile(saved)
+                third = place_usd(str(path), restored)
+                reloaded_merge = restored.node(merge.name())
+                self.assertEqual(restored.displayNode(), reloaded_merge)
+                self.assertEqual(len(reloaded_merge.inputs()), 4)
+                self.assertEqual(reloaded_merge.inputs()[-1], third)
+                children, inputs = parent.children(), merge.inputs()
+                with (
+                    patch.object(
+                        hou.LopNode,
+                        "setCurrent",
+                        side_effect=hou.PermissionError("Selection failed"),
+                    ),
+                    self.assertRaisesRegex(hou.PermissionError, "Selection failed"),
+                ):
+                    place_usd(str(path), parent)
+                self.assertEqual(parent.children(), children)
+                self.assertEqual(merge.inputs(), inputs)
+                self.assertEqual(parent.displayNode(), merge)
+                self.assertFalse(merge.errors())
+            finally:
+                restored.destroy()
+                parent.destroy()
+
+    def test_obj_packed_usd_assets_are_independent_and_preserve_axes_units_identity(
+        self,
+    ):
+        from bk_houdini import placement
+        from bk_houdini.import_usd import place_obj_usd
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "asset.usda"
+            source = Usd.Stage.CreateNew(str(path))
+            UsdGeom.SetStageUpAxis(source, "Z")
+            UsdGeom.SetStageMetersPerUnit(source, 0.01)
+            root = UsdGeom.Xform.Define(source, "/Asset")
+            root.AddTranslateOp().Set((0, 0, 100))
+            UsdGeom.Cube.Define(source, "/Asset/Cube")
+            source.SetDefaultPrim(root.GetPrim())
+            source.GetRootLayer().Save()
+            asset = {
+                "name": "Oak / Chair",
+                "assetBaseId": "base",
+                "id": "version",
+                "assetType": "model",
+            }
+            parent = hou.node("/obj").createNode("subnet", "obj_import_test")
+            parent.parmTuple("t").set((10, 0, 0))
+            parent.parmTuple("s").set((2, 2, 2))
+            restored = hou.node("/obj").createNode("subnet", "obj_import_restored")
+            units_before = hou.hscript("unitlength")[0]
+            stage_before = hou.node("/stage").children()
+            try:
+                hou.hscript("unitlength 0.1")
+                first = place_obj_usd(
+                    str(path),
+                    parent,
+                    (3, 4, 5),
+                    (0, 0, 1),
+                    30,
+                    asset=asset,
+                    restore_materials=False,
+                )
+                second = place_obj_usd(
+                    str(path),
+                    parent,
+                    asset={**asset, "assetType": "scene"},
+                    restore_materials=False,
+                )
+                self.assertEqual(first.name(), "blendkit_Oak___Chair")
+                self.assertNotEqual(first.name(), second.name())
+                self.assertEqual(first.inputs(), ())
+                self.assertEqual(second.inputs(), ())
+                self.assertTrue(first.isDisplayFlagSet())
+                self.assertTrue(second.isDisplayFlagSet())
+                self.assertEqual(hou.node("/stage").children(), stage_before)
+                sop = first.displayNode()
+                usd = sop.input(0)
+                self.assertEqual(usd.type().name(), "usdimport")
+                self.assertFalse(usd.parm("input_unpack").eval())
+                self.assertEqual(sop.geometry().prim(0).type(), hou.primType.PackedPrim)
+                geometry = placement.obj_collision_geometry(
+                    sop.geometry(), first.worldTransform()
+                )
+                for actual, expected in zip(
+                    geometry.boundingBox().center(), (3, 4, 15)
+                ):
+                    self.assertAlmostEqual(actual, expected, places=5)
+                for node in (first, usd, sop):
+                    self.assertEqual(node.comment(), asset["name"])
+                    self.assertEqual(node.userData("blendkit.asset_base_id"), "base")
+                    self.assertEqual(
+                        node.userData("blendkit.source_usd"), str(path.resolve())
+                    )
+                saved = str(Path(directory) / "obj_asset.cpio")
+                parent.saveItemsToFile((first,), saved)
+                restored.loadItemsFromFile(saved)
+                reloaded = restored.node(first.name())
+                self.assertEqual(reloaded.userData("blendkit.asset_id"), "version")
+                self.assertEqual(
+                    reloaded.displayNode().input(0).parm("filepath1").eval(), str(path)
+                )
+            finally:
+                hou.hscript("unitlength " + units_before.split()[2])
+                restored.destroy()
+                parent.destroy()
+
+    def test_obj_import_errors_do_not_leave_objects_or_change_existing_geometry(self):
+        from bk_houdini.import_usd import place_obj_usd
+
+        parent = hou.node("/obj").createNode("subnet", "obj_error_test")
+        existing = parent.createNode("geo", "existing", run_init_scripts=False)
+        existing.createNode("box")
+        before = parent.children()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "invalid.usda"
+                path.write_text("not usd", encoding="utf-8")
+                for filename, error in (
+                    (str(path), ValueError),
+                    ("missing.usd", FileNotFoundError),
+                ):
+                    with self.assertRaises(error):
+                        place_obj_usd(filename, parent)
+                    self.assertEqual(parent.children(), before)
+                path = Path(directory) / "asset.usda"
+                source = Usd.Stage.CreateNew(str(path))
+                cube = UsdGeom.Cube.Define(source, "/Cube")
+                source.SetDefaultPrim(cube.GetPrim())
+                source.GetRootLayer().Save()
+                with self.assertRaisesRegex(ValueError, "material assignment"):
+                    place_obj_usd(str(path), parent, asset={"assetType": "material"})
+                with (
+                    patch.object(
+                        hou.ObjNode,
+                        "setWorldTransform",
+                        side_effect=hou.OperationFailed("Placement failed"),
+                    ),
+                    self.assertRaisesRegex(hou.OperationFailed, "Placement failed"),
+                ):
+                    place_obj_usd(str(path), parent)
+                self.assertEqual(parent.children(), before)
+                self.assertTrue(existing.isDisplayFlagSet())
+        finally:
+            parent.destroy()
+
+    def test_manual_usd_import_defaults_to_solaris_with_explicit_obj_action(self):
+        from bk_houdini import import_usd as importer
+
+        viewer = Mock()
+        ui = Mock()
+        ui.selectFile.return_value = "asset.usda"
+        ui.curDesktop().paneTabOfType.return_value = viewer
+        with (
+            patch.object(hou, "ui", ui, create=True),
+            patch.object(importer, "place_obj_usd") as obj_import,
+            patch.object(importer, "import_usd") as solaris_import,
+        ):
+            viewer.pwd.return_value = hou.node("/obj")
+            importer.choose_and_import(context="obj")
+            obj_import.assert_called_once_with("asset.usda", hou.node("/obj"))
+            solaris_import.assert_not_called()
+            importer.choose_and_import()
+            solaris_import.assert_called_once_with(
+                "asset.usda", parent=hou.node("/stage")
+            )
+
+
+class ObjMaterialTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "material.usda"
+        self.obj = hou.node("/obj").createNode("geo", run_init_scripts=False)
+        self.addCleanup(lambda: self.obj.destroy())
+        self.source = self.obj.createNode("grid")
+        self.source.setDisplayFlag(True)
+        self.source.setRenderFlag(True)
+        self.stage = Usd.Stage.CreateNew(str(self.path))
+        self.material = UsdShade.Material.Define(self.stage, "/Material")
+        self.shader = UsdShade.Shader.Define(self.stage, "/Material/Surface")
+        self.shader.CreateIdAttr("UsdPreviewSurface")
+        self.material.CreateSurfaceOutput().ConnectToSource(
+            self.shader.ConnectableAPI(), "surface"
+        )
+
+    def save(self):
+        self.stage.GetRootLayer().Save()
+
+    def original_model(self):
+        from bk_houdini.import_usd import place_obj_usd
+
+        root = UsdGeom.Xform.Define(self.stage, "/Model")
+        self.stage.SetDefaultPrim(root.GetPrim())
+        UsdGeom.SetStageUpAxis(self.stage, UsdGeom.Tokens.y)
+        UsdGeom.SetStageMetersPerUnit(self.stage, 1)
+        mesh = UsdGeom.Mesh.Define(self.stage, "/Model/Mesh")
+        mesh.CreatePointsAttr(
+            [
+                (x + corner_x, corner_y, 0)
+                for x in (-3, -1, 1, 3)
+                for corner_x, corner_y in ((-0.8, -1), (0.8, -1), (0.8, 1), (-0.8, 1))
+            ]
+        )
+        mesh.CreateFaceVertexCountsAttr([4] * 4)
+        mesh.CreateFaceVertexIndicesAttr(list(range(16)))
+        mesh.CreateSubdivisionSchemeAttr("none")
+        binding = UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim())
+        self.original_colors = {"/Red": (1, 0, 0), "/Green": (0, 1, 0)}
+        for index, path in enumerate(("/Red", "/Green", "/Unsupported")):
+            material = UsdShade.Material.Define(self.stage, path)
+            if path in self.original_colors:
+                shader = UsdShade.Shader.Define(self.stage, path + "/Surface")
+                shader.CreateIdAttr("UsdPreviewSurface")
+                shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(
+                    self.original_colors[path]
+                )
+                material.CreateSurfaceOutput().ConnectToSource(
+                    shader.ConnectableAPI(), "surface"
+                )
+            subset = binding.CreateMaterialBindSubset("Part" + str(index), [index])
+            UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(material)
+        self.save()
+        obj = place_obj_usd(
+            str(self.path),
+            asset={
+                "name": "Original Parts",
+                "id": "model-version",
+                "assetType": "model",
+            },
+            restore_materials=False,
+        )
+        self.addCleanup(obj.destroy)
+        return obj
+
+    def test_obj_import_defaults_to_original_materials_and_setting_keeps_packed(self):
+        from bk_houdini import obj_material, settings
+        from bk_houdini.import_usd import place_obj_usd
+
+        self.app = QApplication.instance() or QApplication([])
+        self.original_model()
+        prefs_path = self.path.parent / "prefs.json"
+        prefs_path.write_text("{}", encoding="utf-8")
+        baseline = hou.node("/mat").children()
+        ui = Mock()
+        with (
+            patch.object(settings, "_path", return_value=prefs_path),
+            patch.object(hou, "ui", ui, create=True),
+            patch.object(hou, "isUIAvailable", return_value=True),
+        ):
+            obj = place_obj_usd(str(self.path))
+            self.addCleanup(obj.destroy)
+            for node in set(hou.node("/mat").children()) - set(baseline):
+                self.addCleanup(node.destroy)
+            self.assertFalse(obj_material.requires_unpack(obj))
+            for prim in obj.displayNode().geometry().prims():
+                original = prim.stringAttribValue("usdmaterialpath")
+                assigned = prim.stringAttribValue("shop_materialpath")
+                if original in self.original_colors:
+                    shader = hou.node(assigned)
+                    self.assertEqual(
+                        shader.parmTuple("basecolor").eval(),
+                        self.original_colors[original],
+                    )
+                else:
+                    self.assertEqual(assigned, "")
+            ui.displayMessage.assert_not_called()
+            self.assertIn("2 restored, 1 unsupported", obj.comment())
+            self.assertIn("/Unsupported", obj.userData("blendkit.obj_material_report"))
+            dialog = settings.SettingsDialog()
+            self.addCleanup(dialog.deleteLater)
+            self.assertTrue(dialog.obj_unpack_original_materials.isChecked())
+            dialog.obj_unpack_original_materials.setChecked(False)
+            dialog._save()
+            self.assertFalse(settings.load().obj_unpack_original_materials)
+            packed = place_obj_usd(str(self.path))
+            self.addCleanup(packed.destroy)
+            self.assertTrue(obj_material.requires_unpack(packed))
+            self.assertEqual(packed.displayNode().type().name(), "xform")
+
+    def test_default_obj_unpack_handles_unbound_and_all_unsupported_materials(self):
+        from bk_houdini import obj_material, settings
+        from bk_houdini.import_usd import place_obj_usd
+
+        self.original_model()
+        for path in self.original_colors:
+            UsdShade.Material(
+                self.stage.GetPrimAtPath(path)
+            ).GetSurfaceOutput().DisconnectSource()
+        self.save()
+        empty_path = self.path.parent / "unbound.usda"
+        empty = Usd.Stage.CreateNew(str(empty_path))
+        cube = UsdGeom.Cube.Define(empty, "/Cube")
+        empty.SetDefaultPrim(cube.GetPrim())
+        empty.GetRootLayer().Save()
+        baseline = hou.node("/mat").children()
+        with patch.object(settings, "load", return_value=settings.Preferences()):
+            for path in (self.path, empty_path):
+                obj = place_obj_usd(str(path))
+                self.addCleanup(obj.destroy)
+                self.assertFalse(obj_material.requires_unpack(obj))
+                self.assertTrue(obj.displayNode().geometry().prims())
+                self.assertEqual(
+                    set(
+                        obj.displayNode()
+                        .geometry()
+                        .primStringAttribValues("shop_materialpath")
+                    ),
+                    {""},
+                )
+        self.assertEqual(hou.node("/mat").children(), baseline)
+
+    def test_restore_original_subset_bindings_after_override_and_separate_branches(
+        self,
+    ):
+        from bk_houdini import obj_material
+
+        obj = self.original_model()
+        obj.parmTuple("t").set((2, 3, 4))
+        matrix = obj.worldTransform()
+        metadata = obj.userDataDict()
+        packed = obj.displayNode()
+        self.shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(
+            (0, 0, 1)
+        )
+        # This override is a separate material asset, not the multi-material model.
+        override_path = self.path.parent / "override.usda"
+        layer = Sdf.Layer.CreateNew(str(override_path))
+        Sdf.CopySpec(self.stage.GetRootLayer(), "/Material", layer, "/Material")
+        layer.Save()
+        override = obj_material.assign_material(
+            str(override_path), obj, allow_unpack=True
+        )
+        self.addCleanup(override.destroy)
+        display = obj.displayNode()
+        render = obj.createNode("null")
+        render.setInput(0, display)
+        render.setRenderFlag(True)
+        before = display.geometry()
+        self.assertEqual(
+            set(before.primStringAttribValues("usdmaterialpath")),
+            {"/Red", "/Green", "/Unsupported", ""},
+        )
+        result, unsupported = obj_material.restore_original_materials(obj)
+        for node in result.values():
+            self.addCleanup(node.destroy)
+        self.assertEqual(set(result), set(self.original_colors))
+        self.assertEqual(set(unsupported), {"/Unsupported"})
+        self.assertIn("no USD Preview", unsupported["/Unsupported"])
+        for branch, old_source in (
+            (obj.displayNode(), display),
+            (obj.renderNode(), render),
+        ):
+            self.assertEqual(branch.inputs()[0].inputs(), (old_source,))
+            geometry = branch.geometry()
+            self.assertEqual(len(geometry.prims()), 4)
+            for prim in geometry.prims():
+                original = prim.stringAttribValue("usdmaterialpath")
+                expected = (
+                    result[original].path()
+                    if original in result
+                    else override.path()
+                    if original
+                    else ""
+                )
+                self.assertEqual(prim.stringAttribValue("shop_materialpath"), expected)
+        self.assertNotEqual(obj.displayNode(), obj.renderNode())
+        self.assertEqual(obj.parm("shop_materialpath").eval(), "")
+        self.assertEqual(obj.userDataDict(), metadata)
+        self.assertEqual(obj.worldTransform(), matrix)
+        self.assertTrue(packed.geometry().prims())
+        for path, node in result.items():
+            self.assertEqual(
+                node.parmTuple("basecolor").eval(), self.original_colors[path]
+            )
+            self.assertEqual(node.userData("blendkit.usd_material_path"), path)
+
+    def test_original_restore_consent_provenance_and_rollback(self):
+        from bk_houdini import obj_material
+
+        obj = self.original_model()
+        source = obj.displayNode()
+        children, shaders = obj.children(), hou.node("/mat").children()
+        with self.assertRaisesRegex(ValueError, "Confirm Unpack"):
+            obj_material.restore_original_materials(obj)
+        self.assertEqual(obj.children(), children)
+        original = obj.parm("shop_materialpath")
+        original.setExpression('"/mat/old_material"', hou.exprLanguage.Hscript)
+        keys = original.keyframes()
+        setter = hou.Parm.set
+        failed = False
+
+        def fail_assignment(parm, *args, **kwargs):
+            nonlocal failed
+            if parm.path() == original.path() and not failed:
+                failed = True
+                raise hou.PermissionError("Assignment became locked")
+            return setter(parm, *args, **kwargs)
+
+        with (
+            patch.object(hou.Parm, "set", fail_assignment),
+            self.assertRaisesRegex(hou.PermissionError, "became locked"),
+        ):
+            obj_material.restore_original_materials(obj, allow_unpack=True)
+        self.assertEqual(obj.children(), children)
+        self.assertEqual(hou.node("/mat").children(), shaders)
+        self.assertEqual(original.keyframes(), keys)
+        self.assertEqual(obj.displayNode(), source)
+        self.assertEqual(obj.renderNode(), source)
+        grid = obj.createNode("grid")
+        grid.setDisplayFlag(True)
+        grid.setRenderFlag(True)
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            obj_material.restore_original_materials(obj)
+        self.assertEqual(hou.node("/mat").children(), shaders)
+        obj.setUserData("blendkit.source_usd", str(self.path.parent / "missing.usda"))
+        with self.assertRaisesRegex(FileNotFoundError, "Original USD"):
+            obj_material.restore_original_materials(obj)
+
+    def test_original_restore_preserves_obj_fallback_only_on_unsupported_parts(self):
+        from bk_houdini import obj_material
+
+        obj = self.original_model()
+        unpack = obj.createNode("unpack")
+        unpack.setInput(0, obj.displayNode())
+        unpack.parm("limit_iterations").set(False)
+        unpack.setDisplayFlag(True)
+        unpack.setRenderFlag(True)
+        fallback = hou.node("/mat").createNode("principledshader::2.0")
+        self.addCleanup(fallback.destroy)
+        obj.parm("shop_materialpath").set(fallback.path())
+        result, unsupported = obj_material.restore_original_materials(obj)
+        for node in result.values():
+            self.addCleanup(node.destroy)
+        self.assertEqual(set(unsupported), {"/Unsupported"})
+        for prim in obj.displayNode().geometry().prims():
+            original = prim.stringAttribValue("usdmaterialpath")
+            expected = (
+                result[original].path()
+                if original in result
+                else fallback.path()
+                if original
+                else ""
+            )
+            self.assertEqual(prim.stringAttribValue("shop_materialpath"), expected)
+        self.assertEqual(obj.parm("shop_materialpath").eval(), "")
+
+    def test_original_restore_all_unsupported_and_selected_action_cancel_report(self):
+        from bk_houdini import obj_material
+
+        obj = self.original_model()
+        ui = Mock()
+        ui.displayMessage.return_value = 1
+        children, shaders = obj.children(), hou.node("/mat").children()
+        with (
+            patch.object(hou, "ui", ui, create=True),
+            patch.object(hou, "selectedNodes", return_value=(obj,)),
+        ):
+            obj_material.restore_selected_original_materials()
+        self.assertEqual(obj.children(), children)
+        self.assertEqual(hou.node("/mat").children(), shaders)
+        ui.displayMessage.assert_called_once()
+        with (
+            patch.object(hou, "ui", ui, create=True),
+            patch.object(hou, "selectedNodes", return_value=(obj,)),
+            patch.object(obj_material, "restore_original_materials") as restore,
+            patch.object(hou, "isUIAvailable", return_value=True),
+        ):
+            ui.reset_mock()
+            ui.displayMessage.return_value = 0
+            restore.return_value = ({"/Red": Mock()}, {"/Unsupported": "No fallback"})
+            obj_material.restore_selected_original_materials()
+            restore.assert_called_once_with(
+                obj, expected_session_id=obj.sessionId(), allow_unpack=True
+            )
+            ui.displayMessage.assert_called_once()
+            self.assertEqual(
+                ui.displayMessage.call_args.kwargs["buttons"],
+                ("Unpack and Restore", "Cancel"),
+            )
+            self.assertIn("kept their", obj.userData("blendkit.obj_material_report"))
+            self.assertIn("1 restored, 1 unsupported", obj.comment())
+        for path in self.original_colors:
+            UsdShade.Material(
+                self.stage.GetPrimAtPath(path)
+            ).GetSurfaceOutput().DisconnectSource()
+        self.save()
+        with self.assertRaisesRegex(ValueError, "No original materials"):
+            obj_material.restore_original_materials(obj, allow_unpack=True)
+        self.assertEqual(obj.children(), children)
+        self.assertEqual(hou.node("/mat").children(), shaders)
+
+    def test_material_report_is_non_modal_persistent_and_replaces_stale_notes(self):
+        from bk_houdini import obj_material
+
+        self.obj.setComment("Original model name\nUser note")
+        original = self.obj.comment()
+        ui = Mock()
+        with (
+            patch.object(hou, "ui", ui, create=True),
+            patch.object(hou, "isUIAvailable", return_value=True),
+            self.assertLogs(obj_material.log, level="WARNING") as logs,
+        ):
+            obj_material.report_unsupported_materials(
+                self.obj, {"/Red": Mock()}, {"/Glass": "No fallback"}
+            )
+            obj_material.report_unsupported_materials(
+                self.obj,
+                {"/Red": Mock(), "/Green": Mock()},
+                {"/Metal": "Unsupported UV"},
+            )
+        ui.displayMessage.assert_not_called()
+        self.assertIn(self.obj.path(), logs.output[-1])
+        self.assertIn("/Metal: Unsupported UV", logs.output[-1])
+        self.assertTrue(self.obj.comment().startswith(original))
+        self.assertEqual(self.obj.comment().count("OBJ materials:"), 1)
+        self.assertNotIn("/Glass", self.obj.userData("blendkit.obj_material_report"))
+        saved = str(self.path.parent / "reported.cpio")
+        self.obj.parent().saveItemsToFile((self.obj,), saved)
+        subnet = hou.node("/obj").createNode("subnet")
+        self.addCleanup(subnet.destroy)
+        subnet.loadItemsFromFile(saved)
+        reloaded = subnet.node(self.obj.name())
+        self.assertEqual(reloaded.comment(), self.obj.comment())
+        self.assertEqual(
+            reloaded.userData("blendkit.obj_material_report"),
+            self.obj.userData("blendkit.obj_material_report"),
+        )
+        obj_material.report_unsupported_materials(self.obj, {"/Red": Mock()}, {})
+        self.assertEqual(self.obj.comment(), original)
+        self.assertIsNone(self.obj.userData("blendkit.obj_material_report"))
+        self.assertIsNone(self.obj.userData("blendkit.obj_material_summary"))
+
+    def test_native_shader_textures_channels_interfaces_and_model_identity(self):
+        from bk_houdini import obj_material
+
+        image_path = self.path.parent / "texture.png"
+        image = QImage(2, 2, QImage.Format_RGB32)
+        image.fill(QColor(80, 120, 200))
+        self.assertTrue(image.save(str(image_path)))
+        uv = self.obj.createNode("uvproject")
+        uv.setInput(0, self.source)
+        uv.setDisplayFlag(True)
+        uv.setRenderFlag(True)
+        self.obj.setUserData("blendkit.asset_id", "original-model")
+        self.obj.parmTuple("t").set((2, 3, 4))
+        matrix = self.obj.worldTransform()
+        reader = UsdShade.Shader.Define(self.stage, "/Material/UV")
+        reader.CreateIdAttr("UsdPrimvarReader_float2")
+        self.material.CreateInput("uvName", Sdf.ValueTypeNames.Token).Set("st")
+        reader.CreateInput("varname", Sdf.ValueTypeNames.Token).ConnectToSource(
+            self.material.ConnectableAPI(), "uvName", UsdShade.AttributeType.Input
+        )
+        transform = UsdShade.Shader.Define(self.stage, "/Material/Transform")
+        transform.CreateIdAttr("UsdTransform2d")
+        transform.CreateInput("in", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            reader.ConnectableAPI(), "result"
+        )
+        transform.CreateInput("scale", Sdf.ValueTypeNames.Float2).Set((2, 3))
+        UsdGeom.SetStageMetersPerUnit(self.stage, 0.01)
+        for name in ("Color", "Normal", "Height"):
+            texture = UsdShade.Shader.Define(self.stage, "/Material/" + name)
+            texture.CreateIdAttr("UsdUVTexture")
+            texture.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(
+                Sdf.AssetPath("texture.png")
+            )
+            texture.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+                transform.ConnectableAPI(), "result"
+            )
+            texture.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+            if name == "Normal":
+                texture.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
+                    (2, 2, 2, 2)
+                )
+                texture.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(
+                    (-1, -1, -1, -1)
+                )
+                self.shader.CreateInput(
+                    "normal", Sdf.ValueTypeNames.Normal3f
+                ).ConnectToSource(texture.ConnectableAPI(), "rgb")
+            elif name == "Height":
+                texture.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
+                    (1, 50, 1, 1)
+                )
+                texture.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(
+                    (0, -10, 0, 0)
+                )
+                self.shader.CreateInput(
+                    "displacement", Sdf.ValueTypeNames.Float
+                ).ConnectToSource(texture.ConnectableAPI(), "g")
+            else:
+                self.shader.CreateInput(
+                    "diffuseColor", Sdf.ValueTypeNames.Color3f
+                ).ConnectToSource(texture.ConnectableAPI(), "rgb")
+                self.shader.CreateInput(
+                    "roughness", Sdf.ValueTypeNames.Float
+                ).ConnectToSource(texture.ConnectableAPI(), "g")
+                self.shader.CreateInput(
+                    "opacity", Sdf.ValueTypeNames.Float
+                ).ConnectToSource(texture.ConnectableAPI(), "a")
+        cube = UsdGeom.Cube.Define(self.stage, "/Preview")
+        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(self.material)
+        UsdShade.Material.Define(self.stage, "/UnusedMaterial")
+        self.save()
+        result = obj_material.assign_material(
+            str(self.path),
+            self.obj,
+            asset={"name": "Blue Texture", "assetType": "material"},
+        )
+        self.addCleanup(result.destroy)
+        self.assertEqual(result.type().name(), "principledshader::2.0")
+        self.assertEqual(result.parm("basecolor_texture").eval(), str(image_path))
+        self.assertEqual(result.parm("rough_monoChannel").eval(), 2)
+        self.assertTrue(result.parm("basecolor_useTextureAlpha").eval())
+        self.assertEqual(result.parmTuple("uvscale").eval(), (2, 3))
+        self.assertEqual(result.parm("baseNormal_texture").eval(), str(image_path))
+        self.assertTrue(result.parm("dispTex_enable").eval())
+        self.assertEqual(result.parm("dispTex_channel").eval(), 2)
+        self.assertAlmostEqual(result.parm("dispTex_scale").eval(), 0.5)
+        self.assertAlmostEqual(result.parm("dispTex_offset").eval(), -0.2)
+        self.assertEqual(self.obj.userData("blendkit.asset_id"), "original-model")
+        self.assertEqual(self.obj.worldTransform(), matrix)
+        assignment = self.obj.displayNode()
+        self.assertEqual(assignment.inputs(), (uv,))
+        self.assertEqual(self.obj.renderNode(), assignment)
+        self.assertEqual(
+            set(assignment.geometry().primStringAttribValues("shop_materialpath")),
+            {result.path()},
+        )
+        self.assertEqual(
+            assignment.geometry().intrinsicValue("primitivecount"),
+            uv.geometry().intrinsicValue("primitivecount"),
+        )
+
+    def test_errors_preserve_assignment_flags_and_leave_no_orphans(self):
+        from bk_houdini import obj_material
+
+        original = self.obj.parm("shop_materialpath")
+        original.set("/mat/existing_material")
+        baseline = hou.node("/mat").children()
+        children = self.obj.children()
+        unsupported = UsdShade.Shader.Define(self.stage, "/Material/Unsupported")
+        unsupported.CreateIdAttr("UnsupportedShader")
+        self.shader.CreateInput(
+            "diffuseColor", Sdf.ValueTypeNames.Color3f
+        ).ConnectToSource(unsupported.ConnectableAPI(), "rgb")
+        self.save()
+        with self.assertRaisesRegex(ValueError, "Unsupported OBJ shader"):
+            obj_material.assign_material(str(self.path), self.obj)
+        unsupported.CreateIdAttr("UsdUVTexture")
+        unsupported.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(
+            Sdf.AssetPath("missing.png")
+        )
+        self.save()
+        with self.assertRaisesRegex(FileNotFoundError, "texture not found"):
+            obj_material.assign_material(str(self.path), self.obj)
+        image = QImage(1, 1, QImage.Format_RGB32)
+        image.fill(QColor("blue"))
+        self.assertTrue(image.save(str(self.path.parent / "valid.png")))
+        unsupported.GetInput("file").Set(Sdf.AssetPath("valid.png"))
+        reader = UsdShade.Shader.Define(self.stage, "/Material/UV")
+        reader.CreateIdAttr("UsdPrimvarReader_float2")
+        unsupported.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            reader.ConnectableAPI(), "result"
+        )
+        a = self.material.CreateInput("a", Sdf.ValueTypeNames.Token)
+        b = self.material.CreateInput("b", Sdf.ValueTypeNames.Token)
+        a.ConnectToSource(
+            self.material.ConnectableAPI(), "b", UsdShade.AttributeType.Input
+        )
+        b.ConnectToSource(
+            self.material.ConnectableAPI(), "a", UsdShade.AttributeType.Input
+        )
+        reader.CreateInput("varname", Sdf.ValueTypeNames.Token).ConnectToSource(
+            self.material.ConnectableAPI(), "a", UsdShade.AttributeType.Input
+        )
+        self.save()
+        with self.assertRaisesRegex(ValueError, "Cyclic material connection"):
+            obj_material.assign_material(str(self.path), self.obj)
+        UsdShade.Material.Define(self.stage, "/Ambiguous")
+        self.save()
+        with self.assertRaisesRegex(ValueError, "found 2"):
+            obj_material.assign_material(str(self.path), self.obj)
+        self.stage.RemovePrim("/Ambiguous")
+        self.assertEqual(hou.node("/mat").children(), baseline)
+        self.assertEqual(self.obj.children(), children)
+        self.assertEqual(original.eval(), "/mat/existing_material")
+        self.assertEqual(self.obj.displayNode(), self.source)
+        self.assertEqual(self.obj.renderNode(), self.source)
+        self.shader.GetInput("diffuseColor").DisconnectSource()
+        self.shader.GetInput("diffuseColor").Set((0.1, 0.2, 0.3))
+        self.save()
+        original.setExpression('"/mat/existing_material"', hou.exprLanguage.Hscript)
+        keys = original.keyframes()
+        setter = hou.Parm.set
+        failed = False
+
+        def fail_assignment(parm, *args, **kwargs):
+            nonlocal failed
+            if parm.path() == original.path() and not failed:
+                failed = True
+                raise hou.PermissionError("Assignment became locked")
+            return setter(parm, *args, **kwargs)
+
+        with (
+            patch.object(hou.Parm, "set", fail_assignment),
+            self.assertRaisesRegex(hou.PermissionError, "became locked"),
+        ):
+            obj_material.assign_material(str(self.path), self.obj)
+        self.assertEqual(original.keyframes(), keys)
+        self.assertEqual(hou.node("/mat").children(), baseline)
+        self.assertEqual(self.obj.children(), children)
+        self.assertEqual(self.obj.displayNode(), self.source)
+        self.assertEqual(self.obj.renderNode(), self.source)
+
+    def test_packed_consent_separate_render_branch_and_replaced_target(self):
+        from bk_houdini import obj_material
+
+        cube = UsdGeom.Cube.Define(self.stage, "/Cube")
+        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(self.material)
+        self.shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(
+            (0, 1, 0)
+        )
+        self.save()
+        usd = self.obj.createNode("usdimport")
+        usd.parm("filepath1").set(str(self.path))
+        usd.setDisplayFlag(True)
+        self.source.setRenderFlag(True)
+        self.assertTrue(obj_material.requires_unpack(self.obj))
+        baseline = self.obj.children()
+        with self.assertRaisesRegex(ValueError, "Confirm Unpack"):
+            obj_material.assign_material(str(self.path), self.obj)
+        self.assertEqual(self.obj.children(), baseline)
+        result = obj_material.assign_material(
+            str(self.path), self.obj, allow_unpack=True
+        )
+        self.addCleanup(result.destroy)
+        display = self.obj.displayNode()
+        render = self.obj.renderNode()
+        self.assertEqual(display.inputs()[0].type().name(), "unpack")
+        self.assertEqual(display.inputs()[0].inputs(), (usd,))
+        self.assertEqual(render.inputs(), (self.source,))
+        self.assertNotEqual(display, render)
+        self.assertFalse(obj_material.requires_unpack(self.obj))
+        self.assertTrue(usd.geometry().prims())
+        old_id = self.obj.sessionId()
+        path, name = self.obj.path(), self.obj.name()
+        self.obj.destroy()
+        self.obj = hou.node("/obj").createNode("geo", name, run_init_scripts=False)
+        self.obj.createNode("box")
+        self.assertEqual(self.obj.path(), path)
+        with self.assertRaisesRegex(ValueError, "no longer exists"):
+            obj_material.assign_material(
+                str(self.path), self.obj, expected_session_id=old_id
+            )
+        self.obj.parm("shop_materialpath").lock(True)
+        with self.assertRaisesRegex(ValueError, "not editable"):
+            obj_material.assign_material(str(self.path), self.obj)
+
+    def test_material_hover_consent_download_and_completion_routing(self):
+        from bk_houdini import placement
+
+        cube = UsdGeom.Cube.Define(self.stage, "/Cube")
+        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(self.material)
+        self.save()
+        usd = self.obj.createNode("usdimport")
+        usd.parm("filepath1").set(str(self.path))
+        usd.setDisplayFlag(True)
+        usd.setRenderFlag(True)
+        session = Mock(
+            is_material=True,
+            is_solaris=False,
+            closed=False,
+            closing=False,
+            dropped=False,
+            drop_pending=False,
+            dragging=False,
+            cursor_set=False,
+            material_unpack_allowed=False,
+        )
+        session.asset = {"name": "Material", "assetType": "material"}
+        viewport = Mock()
+        viewport.queryNodeAtPixel.return_value = None
+        placement.Session._update_obj_surface(session, viewport, 10, 20)
+        self.assertFalse(session.valid)
+        self.assertEqual(session.material_target, "")
+        viewport.queryNodeAtPixel.return_value = self.obj
+        placement.Session._update_obj_surface(session, viewport, 10, 20)
+        self.assertTrue(session.valid)
+        self.assertEqual(session.material_target_id, self.obj.sessionId())
+        viewport.mapToWorld.assert_not_called()
+        viewport.queryWorldPositionAndNormal.assert_not_called()
+        ui = Mock()
+        ui.displayMessage.return_value = 1
+        with patch.object(hou, "ui", ui, create=True):
+            self.obj.parm("shop_materialpath").lock(True)
+            self.assertFalse(placement.Session.drop(session))
+            session.fail.assert_called_once()
+            session.job.start.assert_not_called()
+            ui.displayMessage.assert_not_called()
+            self.obj.parm("shop_materialpath").lock(False)
+            self.assertFalse(placement.Session.drop(session))
+            session.job.start.assert_not_called()
+            self.assertFalse(session.dropped)
+            ui.displayMessage.return_value = 0
+            self.assertTrue(placement.Session.drop(session))
+        session.job.start.assert_called_once()
+        self.assertTrue(session.material_unpack_allowed)
+        with (
+            patch.object(placement.obj_material, "assign_material") as assign,
+            patch.object(placement, "place_obj_usd") as geometry,
+            patch.object(placement, "place_usd") as solaris,
+        ):
+            placement.Session._finished(session, str(self.path))
+            assign.assert_called_once_with(
+                str(self.path),
+                self.obj,
+                asset=session.asset,
+                expected_session_id=self.obj.sessionId(),
+                allow_unpack=True,
+            )
+            geometry.assert_not_called()
+            solaris.assert_not_called()
+            session.close.assert_called_once()
+
+    def _material_drag_session(self):
+        from bk_houdini import placement, settings
+
+        self.app = QApplication.instance() or QApplication([])
+        cube = UsdGeom.Cube.Define(self.stage, "/Cube")
+        UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(self.material)
+        self.save()
+        usd = self.obj.createNode("usdimport")
+        usd.parm("filepath1").set(str(self.path))
+        usd.setDisplayFlag(True)
+        usd.setRenderFlag(True)
+        bridge = QObject()
+        bridge.task_updated = Mock()
+        bridge.error = Mock()
+        bridge.cancel_requested = Mock()
+        job = Mock()
+        for patcher in (
+            patch.object(placement.client, "bridge", return_value=bridge),
+            patch.object(placement, "AssetDownload", return_value=job),
+            patch.object(placement.hou, "SimpleDrawable"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        viewer = Mock()
+        viewer.pwd.return_value = hou.node("/obj")
+        viewer.currentState.return_value = placement.OBJ_STATE_NAME
+        viewer.qtScreenGeometry.return_value = QRect(0, 0, 100, 100)
+        session = placement.Session(
+            {"name": "Material", "assetType": "material"},
+            viewer,
+            settings.Preferences(),
+            "blender.exe",
+        )
+        self.addCleanup(session.close)
+        session.valid = True
+        session.material_target = self.obj.path()
+        session.material_target_id = self.obj.sessionId()
+        session.dragging = True
+        self.app.installEventFilter(session)
+        session.timer.setInterval(1)
+        session.timer.start()
+        return session, job
+
+    def test_material_confirmation_handles_real_nested_qt_drag_events(self):
+        from bk_houdini import placement
+
+        session, job = self._material_drag_session()
+        ui = Mock()
+
+        def confirm(*_args, **_kwargs):
+            dialog = QDialog()
+            button = QPushButton("Unpack and Assign", dialog)
+            button.clicked.connect(dialog.accept)
+            QTimer.singleShot(0, session._poll_cursor)
+            QTimer.singleShot(0, session._check_release)
+            QTimer.singleShot(0, lambda: QTest.mouseClick(button, Qt.LeftButton))
+            QTimer.singleShot(50, dialog.reject)
+            return 0 if dialog.exec() == QDialog.Accepted else 1
+
+        ui.displayMessage.side_effect = confirm
+        with (
+            patch.object(hou, "ui", ui, create=True),
+            patch.object(
+                placement, "cursor_position", return_value=(200, 200)
+            ) as cursor,
+        ):
+            self.assertTrue(session.drop())
+            cursor.assert_not_called()
+        ui.displayMessage.assert_called_once()
+        self.assertFalse(session.closed)
+        self.assertTrue(session.dropped)
+        self.assertTrue(session.material_unpack_allowed)
+        self.assertFalse(session.dragging)
+        self.assertFalse(session.drop_pending)
+        self.assertFalse(session.timer.isActive())
+        job.start.assert_called_once()
+        job.cancel.assert_not_called()
+
+    def test_closed_session_during_confirmation_never_starts_download(self):
+        session, job = self._material_drag_session()
+        ui = Mock()
+
+        def confirm(*_args, **_kwargs):
+            loop = QEventLoop()
+            QTimer.singleShot(0, session.close)
+            QTimer.singleShot(20, loop.quit)
+            loop.exec()
+            return 0
+
+        ui.displayMessage.side_effect = confirm
+        with patch.object(hou, "ui", ui, create=True):
+            self.assertFalse(session.drop())
+        self.assertTrue(session.closed)
+        self.assertFalse(session.dropped)
+        job.start.assert_not_called()
+        job.cancel.assert_called_once()
+
 
 class BrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_right_click_details_metadata_thumbnail_and_actions_survive_search(self):
+        from bk_houdini import browser, settings
+
+        class FakeClient(QObject):
+            search_requested = Signal(str, str, str, object, str, str)
+            results = Signal(str, object)
+            thumbnail = Signal(str, str)
+            error = Signal(str, str)
+
+        asset = {
+            "id": "version",
+            "assetBaseId": "base",
+            "name": "Locked <b>Asset</b>",
+            "assetType": "model",
+            "canDownload": 0,
+            "author": {"id": 42, "fullName": "Artist"},
+            "description": "<b>Plain description</b>\n" + "More details. " * 200,
+            "tags": ["wood", "furniture"],
+            "priceExVatFormatted": "$12.00",
+            "license": "royalty_free",
+            "downloadCount": 0,
+            "ratingsAverage": {"quality": 8.5},
+            "ratingsCount": {"quality": 12},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            bridge = FakeClient()
+            with (
+                patch.object(browser.client, "bridge", return_value=bridge),
+                patch.object(
+                    settings, "_path", return_value=Path(directory) / "prefs.json"
+                ),
+            ):
+                widget = browser.Browser()
+                self.addCleanup(widget.deleteLater)
+                widget.resize(800, 600)
+                widget.show()
+                self.addCleanup(widget.close)
+                bridge.results.emit(widget.request_id, {"results": [asset]})
+                QTest.qWait(10)
+                point = widget.grid.visualItemRect(widget.grid.item(0)).center()
+                widget.grid.customContextMenuRequested.emit(point)
+                dialog = widget.findChild(browser.AssetDetailDialog)
+                self.assertIsNotNone(dialog)
+                self.addCleanup(dialog.close)
+                self.assertTrue(dialog.isVisible())
+                self.assertEqual(dialog.windowModality(), Qt.NonModal)
+                self.assertEqual(dialog.fields["Name"].text(), asset["name"])
+                self.assertEqual(dialog.fields["Name"].textFormat(), Qt.PlainText)
+                self.assertEqual(dialog.fields["Author"].text(), "Artist")
+                self.assertEqual(dialog.fields["Price"].text(), "$12.00")
+                self.assertEqual(dialog.fields["License"].text(), "Royalty Free")
+                self.assertEqual(dialog.fields["Downloads"].text(), "0")
+                self.assertIn("8.5/10 (12)", dialog.fields["Rating"].text())
+                self.assertEqual(
+                    dialog.fields["Description"].text(), asset["description"]
+                )
+                self.assertEqual(dialog.fields["Tags"].text(), "wood, furniture")
+                image_path = Path(directory) / "late.png"
+                image = QImage(32, 32, QImage.Format_RGB32)
+                image.fill(QColor("green"))
+                self.assertTrue(image.save(str(image_path)))
+                bridge.thumbnail.emit("version", str(image_path))
+                self.assertEqual(
+                    dialog.thumbnail.pixmap().toImage().pixelColor(64, 64),
+                    QColor("green"),
+                )
+                widget.grid.clear()
+                with (
+                    patch.object(widget, "_open_asset") as view,
+                    patch.object(widget, "_context_menu") as actions,
+                    patch.object(widget, "_search_author") as author,
+                ):
+                    buttons = {
+                        button.text(): button
+                        for button in dialog.findChildren(QPushButton)
+                    }
+                    buttons["View on Blendkit.com"].click()
+                    self.assertEqual(view.call_args.args[0].data(Qt.UserRole), asset)
+                    buttons["Actions..."].click()
+                    self.assertEqual(
+                        actions.call_args.kwargs["item"].data(Qt.UserRole), asset
+                    )
+                    buttons["More by this author"].click()
+                    author.assert_called_once_with(42)
+                    self.assertFalse(dialog.isVisible())
+
+    def test_detail_missing_metadata_and_locked_actions_do_not_start_placement(self):
+        from bk_houdini import browser, placement
+
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        host.grid = Mock()
+        host._place_asset = Mock()
+        host._open_asset = Mock()
+        item = Mock()
+        item.data.return_value = {
+            "name": "Locked",
+            "assetType": "scene",
+            "canDownload": 0,
+        }
+        host.grid.itemAt.return_value = item
+        host.grid.viewport().mapToGlobal.return_value = QPoint()
+
+        class Menu:
+            def __init__(self, _parent):
+                self.actions = []
+
+            def addAction(self, text):
+                action = QAction(text, host)
+                self.actions.append(action)
+                return action
+
+            def setDefaultAction(self, _action):
+                pass
+
+            def addSeparator(self):
+                pass
+
+            def exec(self, _position):
+                for action in self.actions[:2]:
+                    self_case.assertFalse(action.isEnabled())
+
+        self_case = self
+        with (
+            patch.object(browser, "QMenu", Menu),
+            patch.object(placement, "_active", None),
+        ):
+            browser.Browser._context_menu(host, QPoint(), item=item)
+        host._place_asset.assert_not_called()
+        dialog = browser.AssetDetailDialog(
+            {"name": "Unknown", "ratingsAverage": "invalid"}
+        )
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.fields["Author"].text(), "Not available")
+        self.assertEqual(dialog.fields["Rating"].text(), "Unavailable (invalid rating)")
+        self.assertFalse(dialog.thumbnail.pixmap().isNull())
+
+    def test_browser_material_actions_default_solaris_and_offer_explicit_obj(self):
+        from bk_houdini import browser, placement
+
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        host.grid = Mock()
+        host.status = Mock()
+        host._open_asset = Mock()
+        item = Mock()
+        item.data.return_value = {"assetType": "material", "name": "Material"}
+        host.grid.itemAt.return_value = item
+        host.grid.viewport().mapToGlobal.return_value = QPoint()
+        host._place_asset = lambda *args, **kwargs: browser.Browser._place_asset(
+            host, *args, **kwargs
+        )
+
+        case = self
+
+        class Menu:
+            def __init__(self, _parent):
+                self.actions = []
+                self.default = None
+
+            def addAction(self, text):
+                action = QAction(text, host)
+                self.actions.append(action)
+                return action
+
+            def setDefaultAction(self, action):
+                self.default = action
+
+            def addSeparator(self):
+                pass
+
+            def exec(self, _position):
+                solaris, obj = self.actions[:2]
+                case.assertEqual(self.default, solaris)
+                solaris.trigger()
+                obj.trigger()
+
+        with (
+            patch.object(browser, "QMenu", Menu),
+            patch.object(placement, "_active", None),
+            patch.object(placement, "start") as start,
+        ):
+            browser.Browser._context_menu(host, QPoint())
+            browser.Browser._drag_asset(host, item)
+            self.assertEqual(
+                [
+                    (call.kwargs["context"], call.kwargs["source"])
+                    for call in start.call_args_list
+                ],
+                [("solaris", None), ("obj", None), (None, host.grid)],
+            )
 
     def test_preferences_roundtrip_and_reject_invalid_values(self):
         from bk_houdini import settings
@@ -160,6 +1343,13 @@ class BrowserTests(unittest.TestCase):
                 prefs = settings.Preferences(160, directory, True)
                 settings.save(prefs)
                 self.assertEqual(settings.load(), prefs)
+                path.write_text("{}", encoding="utf-8")
+                self.assertTrue(settings.load().obj_unpack_original_materials)
+                path.write_text(
+                    '{"obj_unpack_original_materials": "false"}', encoding="utf-8"
+                )
+                with self.assertRaises(ValueError):
+                    settings.load()
                 path.write_text('{"thumbnail_size": 0}', encoding="utf-8")
                 with self.assertRaises(ValueError):
                     settings.load()
@@ -715,6 +1905,152 @@ class PlacementTests(unittest.TestCase):
             self.assertIn("Settings > Files", failures[0])
             bridge.operation_requested.emit.assert_not_called()
 
+    def test_obj_context_registers_native_state_with_explicit_solaris_selection(
+        self,
+    ):
+        from bk_houdini import placement, settings
+
+        viewer = Mock()
+        viewer.type.return_value = hou.paneTabType.SceneViewer
+        viewer.pwd.return_value = hou.node("/obj")
+        desktop = Mock()
+        desktop.currentPaneTabs.return_value = [viewer]
+        ui = Mock(curDesktop=Mock(return_value=desktop))
+        with (
+            patch.object(hou, "ui", ui, create=True),
+            patch.object(placement, "_active", None),
+            patch.object(placement, "_registered", False),
+            patch.object(
+                placement.settings, "load", return_value=settings.Preferences()
+            ) as prefs,
+            patch.object(
+                placement, "resolve_blender_executable", return_value="blender.exe"
+            ) as preflight,
+            patch.object(placement.hou, "ViewerStateTemplate") as template,
+            patch.object(placement, "Session") as session,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Solaris"):
+                placement.start({"assetType": "material"}, context="solaris")
+            preflight.assert_not_called()
+            prefs.assert_not_called()
+            session.assert_not_called()
+            ui.registerViewerState.assert_not_called()
+            placement.start({"assetType": "material"}, context="obj")
+            session.assert_called_once_with(
+                {"assetType": "material"}, viewer, prefs.return_value, "blender.exe"
+            )
+            session.return_value.begin.assert_called_once_with(False)
+            self.assertEqual(ui.registerViewerState.call_count, 2)
+            self.assertEqual(
+                template.call_args_list[-1].args,
+                (
+                    placement.OBJ_STATE_NAME,
+                    "Place Blendkit Asset",
+                    hou.objNodeTypeCategory(),
+                ),
+            )
+
+    def test_obj_raycast_uses_world_transforms_and_invalidates_collision_cache(self):
+        from bk_houdini import placement
+
+        obj = hou.node("/obj").createNode(
+            "geo", "obj_pick_test", run_init_scripts=False
+        )
+        sop = obj.createNode("box")
+        sop.parmTuple("size").set((2, 0.2, 2))
+        obj.parmTuple("t").set((2, 3, 4))
+        obj.parmTuple("r").set((0, 0, 30))
+        obj.parmTuple("s").set((2, 1, 0.5))
+        session = Mock(collider_key=None, is_material=False)
+        viewport = Mock()
+        viewport.queryNodeAtPixel.return_value = obj
+        normal = hou.Vector3(-0.5, 3**0.5 / 2, 0)
+        position = hou.Vector3(0, 0.1, 0) * obj.worldTransform()
+        viewport.mapToWorld.return_value = (-normal, position + normal * 5)
+        try:
+            with patch.object(
+                placement,
+                "obj_collision_geometry",
+                wraps=placement.obj_collision_geometry,
+            ) as collision:
+                placement.Session._update_obj_surface(session, viewport, 10, 20)
+                placement.Session._update_obj_surface(session, viewport, 10, 20)
+                self.assertEqual(collision.call_count, 1)
+                self.assertTrue(session.valid)
+                for actual, expected in zip(session.position, position):
+                    self.assertAlmostEqual(actual, expected, places=5)
+                for actual, expected in zip(session.normal, normal):
+                    self.assertAlmostEqual(actual, expected, places=5)
+                viewport.queryWorldPositionAndNormal.assert_not_called()
+                obj.parmTuple("t").set((2, 4, 4))
+                position = hou.Vector3(0, 0.1, 0) * obj.worldTransform()
+                viewport.mapToWorld.return_value = (-normal, position + normal * 5)
+                placement.Session._update_obj_surface(session, viewport, 10, 20)
+                self.assertEqual(collision.call_count, 2)
+                viewport.queryWorldPositionAndNormal.side_effect = hou.NotAvailable(
+                    "Not available in this context."
+                )
+                viewport.mapToWorld.return_value = (
+                    hou.Vector3(0, -1, 0),
+                    hou.Vector3(20, 8, 30),
+                )
+                placement.Session._update_obj_surface(session, viewport, 10, 20)
+                self.assertTrue(session.valid)
+                self.assertEqual(tuple(session.position), (20, 0, 30))
+                viewport.queryWorldPositionAndNormal.assert_not_called()
+        finally:
+            obj.destroy()
+
+    def test_empty_obj_viewport_uses_ground_without_lop_only_query(self):
+        from bk_houdini import placement
+
+        session = Mock(collider_key=None, is_material=False)
+        viewport = Mock()
+        viewport.queryNodeAtPixel.return_value = None
+        viewport.queryWorldPositionAndNormal.side_effect = hou.NotAvailable(
+            "Not available in this context."
+        )
+        viewport.mapToWorld.return_value = (hou.Vector3(0, -1, 0), hou.Vector3(2, 4, 3))
+        placement.Session._update_obj_surface(session, viewport, 10, 20)
+        self.assertTrue(session.valid)
+        self.assertEqual(tuple(session.position), (2, 0, 3))
+        self.assertEqual(tuple(session.normal), (0, 1, 0))
+        self.assertIsNone(session.collider)
+        for direction in (hou.Vector3(1, 0, 0), hou.Vector3(0, 1, 0)):
+            viewport.mapToWorld.return_value = (direction, hou.Vector3(2, 4, 3))
+            placement.Session._update_obj_surface(session, viewport, 10, 20)
+            self.assertFalse(session.valid)
+        viewport.queryWorldPositionAndNormal.assert_not_called()
+
+    def test_finished_placement_routes_to_obj_without_solaris_nodes(self):
+        from bk_houdini import placement
+
+        session = Mock(
+            closed=False,
+            is_solaris=False,
+            is_material=False,
+            position=hou.Vector3(3, 4, 5),
+            normal=hou.Vector3(0, 1, 0),
+            yaw=30,
+        )
+        session.parent_node = hou.node("/obj")
+        session.asset = {"assetType": "model", "name": "Chair"}
+        with (
+            patch.object(placement, "place_obj_usd") as obj_import,
+            patch.object(placement, "place_usd") as solaris_import,
+        ):
+            placement.Session._finished(session, "asset.usda")
+            obj_import.assert_called_once_with(
+                "asset.usda",
+                session.parent_node,
+                (3, 4, 5),
+                (0, 1, 0),
+                30,
+                asset=session.asset,
+            )
+            solaris_import.assert_not_called()
+            session.close.assert_called_once()
+
     def test_blender_preflight_sources_cache_and_changed_executable(self):
         from bk_houdini import download, settings
 
@@ -924,7 +2260,8 @@ class PlacementTests(unittest.TestCase):
 
         viewport = Mock()
         viewport.queryWorldPositionAndNormal.return_value = ((1, 2, 3), (0, 0, 1), True)
-        position, normal, valid = pick_surface(None, viewport, 10, 20)
+        position, normal, valid = pick_surface(None, viewport, 10.25, 20.75)
+        viewport.queryWorldPositionAndNormal.assert_called_once_with(10, 20)
         self.assertEqual(tuple(position), (1, 2, 3))
         self.assertEqual(tuple(normal), (0, 0, 1))
         self.assertTrue(valid)
@@ -986,6 +2323,7 @@ class PlacementTests(unittest.TestCase):
         state = State("placement", Mock())
         session = Mock()
         session.dragging = True
+        session.drop_pending = False
         event = Mock()
         event.device().isRightButton.return_value = False
         with patch.object(state, "_session", return_value=session):
@@ -1004,9 +2342,11 @@ class PlacementTests(unittest.TestCase):
 
         session = Mock()
         session.dropped, session.valid = False, True
+        session.drop_pending = False
         session.closed, session.closing = False, False
         session.dragging, session.cursor_set = True, True
         session.previous_state = "select"
+        session.state_name = placement.STATE_NAME
         session.viewer.currentState.return_value = placement.STATE_NAME
         app = Mock()
         with (
@@ -1028,6 +2368,48 @@ class PlacementTests(unittest.TestCase):
         session.arrow.show.assert_called_once_with(False)
         session.arrow.enable.assert_called_once_with(False)
         session.viewer.setCurrentState.assert_called_once_with("select")
+
+    def test_finished_placement_restores_viewer_after_import_changes_current_state(
+        self,
+    ):
+        from bk_houdini import placement
+
+        for initial_state in (placement.OBJ_STATE_NAME, "view"):
+            with self.subTest(initial_state=initial_state):
+                session = Mock(
+                    closed=False,
+                    closing=False,
+                    dragging=False,
+                    cursor_set=False,
+                    is_solaris=False,
+                    is_material=False,
+                    position=(0, 0, 0),
+                    normal=(0, 1, 0),
+                    yaw=0,
+                    state_name=placement.OBJ_STATE_NAME,
+                    previous_state="select",
+                )
+                session.viewer.currentState.return_value = initial_state
+                session.close.side_effect = lambda session=session, **kwargs: (
+                    placement.Session.close(session, **kwargs)
+                )
+
+                def import_asset(*args, session=session, **kwargs):
+                    session.viewer.currentState.return_value = "objmanip"
+
+                with (
+                    patch.object(placement, "_active", session),
+                    patch.object(placement, "place_obj_usd", side_effect=import_asset),
+                ):
+                    placement.Session._finished(session, "asset.usda")
+                    self.assertIsNone(placement._active)
+                if initial_state == placement.OBJ_STATE_NAME:
+                    session.viewer.setCurrentState.assert_called_once_with("select")
+                else:
+                    session.viewer.setCurrentState.assert_not_called()
+                self.assertTrue(session.closed)
+                session.job.cancel.assert_called_once()
+                session.lines.enable.assert_called_once_with(False)
 
     def test_place_usd_converts_axes_units_and_aligns_to_surface(self):
         from bk_houdini.import_usd import place_usd
@@ -1076,7 +2458,7 @@ class PlacementTests(unittest.TestCase):
             executable = Path(directory) / "blender.exe"
             executable.touch()
             job = download.AssetDownload(
-                {"assetType": "model", "id": "version", "name": "Chair"},
+                {"assetType": "material", "id": "version", "name": "Painted Ceramic"},
                 settings.Preferences(global_dir=directory, blender_exe=str(executable)),
             )
             visual_progress = []
@@ -1088,16 +2470,30 @@ class PlacementTests(unittest.TestCase):
             )
             blend = Path(directory) / "asset.blend"
             blend.touch()
-            bridge.task_updated.emit(
-                job.request_id,
-                {"status": "finished", "result": {"file_paths": [str(blend)]}},
-            )
+            stale_output = blend.with_suffix(".usd")
+            stale_stage = Usd.Stage.CreateNew(str(stale_output))
+            UsdGeom.Xform.Define(stale_stage, "/root")
+            stale_stage.GetRootLayer().Save()
+            stale_wrapper = stale_output.with_suffix(".usda")
+            stale_wrapper.write_text("#usda 1.0\n", encoding="utf-8")
+            with self.assertLogs(download.LOG, level="WARNING"):
+                bridge.task_updated.emit(
+                    job.request_id,
+                    {"status": "finished", "result": {"file_paths": [str(blend)]}},
+                )
+            self.assertFalse(stale_output.exists())
+            self.assertFalse(stale_wrapper.exists())
             self.assertEqual(operations[-1][1], "/tools/run")
             self.assertEqual(operations[-1][2]["script_id"], "export_usd")
             self.assertEqual(
                 operations[-1][2]["blender_exe_path"], str(executable.resolve())
             )
             self.assertTrue(operations[-1][2]["params"]["export_mtlx"])
+            self.assertEqual(operations[-1][2]["params"]["asset_type"], "material")
+            self.assertEqual(
+                operations[-1][2]["params"]["asset_name"], "Painted Ceramic"
+            )
+            self.assertEqual(operations[-1][2]["params"]["asset_id"], "version")
             self.assertEqual(visual_progress, [0.0, 0.25, 1.0])
             bridge.task_updated.emit(
                 job.request_id, {"status": "running", "progress": 10}
@@ -1135,6 +2531,37 @@ class PlacementTests(unittest.TestCase):
                 )
                 self.assertFalse(job.active)
                 self.assertIn("invalid download progress", errors[-1])
+
+    def test_empty_material_cache_is_removed_without_deleting_valid_exports_or_blend(
+        self,
+    ):
+        from bk_houdini import download
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blend = root / "empty.blend"
+            blend.write_bytes(b"original material asset")
+            empty = root / "empty.usd"
+            wrapper = empty.with_suffix(".usda")
+            stage = Usd.Stage.CreateNew(str(empty))
+            UsdGeom.Xform.Define(stage, "/root")
+            stage.GetRootLayer().Save()
+            wrapper.write_text("#usda 1.0\n", encoding="utf-8")
+            with self.assertLogs(download.LOG, level="WARNING"):
+                self.assertTrue(download._discard_empty_material_export(empty))
+            self.assertFalse(empty.exists())
+            self.assertFalse(wrapper.exists())
+            self.assertEqual(blend.read_bytes(), b"original material asset")
+            valid = root / "valid.usd"
+            stage = Usd.Stage.CreateNew(str(valid))
+            UsdShade.Material.Define(stage, "/Material")
+            stage.GetRootLayer().Save()
+            valid_wrapper = valid.with_suffix(".usda")
+            valid_wrapper.write_text("#usda 1.0\n", encoding="utf-8")
+            content = valid.read_bytes()
+            self.assertFalse(download._discard_empty_material_export(valid))
+            self.assertEqual(valid.read_bytes(), content)
+            self.assertTrue(valid_wrapper.is_file())
 
     def test_material_placement_binds_only_picked_prim_and_rolls_back_missing_target(
         self,
@@ -1185,6 +2612,21 @@ class PlacementTests(unittest.TestCase):
                     stage.GetPrimAtPath(target_root + "/Second")
                 ).ComputeBoundMaterial()
                 self.assertFalse(other)
+                merge = node.input(0).input(0)
+                previous_inputs = merge.inputs()
+                another = place_usd(target_path, parent, position=(3, 0, 0))
+                self.assertEqual(parent.displayNode(), node)
+                self.assertEqual(merge.inputs(), previous_inputs + (another,))
+                updated = node.stage()
+                self.assertTrue(
+                    updated.GetPrimAtPath(
+                        another.input(0).parm("primpath1").eval() + "/First"
+                    )
+                )
+                material_after, _ = UsdShade.MaterialBindingAPI(
+                    updated.GetPrimAtPath(target_root + "/First")
+                ).ComputeBoundMaterial()
+                self.assertEqual(material_after.GetPath(), material.GetPath())
                 count = len(parent.children())
                 with self.assertRaisesRegex(ValueError, "no longer exists"):
                     place_usd(material_path, parent, material_target="/Missing")

@@ -132,6 +132,7 @@ class Preferences:
     max_resolution: str = "2048"
     search_order: str = ""
     search_filters: dict[str, str | int | bool] = field(default_factory=dict)
+    obj_unpack_original_materials: bool = True
 
     def cache_dir(self):
         return self.global_dir or str(
@@ -158,6 +159,7 @@ def load():
         or not 48 <= prefs.thumbnail_size <= 256
         or not isinstance(prefs.global_dir, str)
         or type(prefs.search_free_only) is not bool
+        or type(prefs.obj_unpack_original_materials) is not bool
         or not isinstance(prefs.blender_exe, str)
         or not isinstance(prefs.max_resolution, str)
         or prefs.max_resolution
@@ -170,6 +172,8 @@ def load():
 
 def save(prefs):
     validate_search_options(prefs.search_order, prefs.search_filters)
+    if type(prefs.obj_unpack_original_materials) is not bool:
+        raise ValueError("OBJ unpack and original material setting must be a boolean.")
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(asdict(prefs), indent=2), encoding="utf-8")
@@ -194,6 +198,25 @@ class SettingsDialog(QDialog):
 
         general = QWidget()
         general_form = QFormLayout(general)
+        workflow = QLabel(
+            "Recommended/default workflow: Solaris with USD/MaterialX.\n"
+            "OBJ is a basic alternative using native geometry and USD Preview Surface materials."
+        )
+        workflow.setWordWrap(True)
+        general_form.addRow(workflow)
+        self.obj_unpack_original_materials = QCheckBox(
+            "Unpack and assign original materials in OBJ"
+        )
+        self.obj_unpack_original_materials.setChecked(
+            prefs.obj_unpack_original_materials
+        )
+        self.obj_unpack_original_materials.setToolTip(
+            "Enabled by default for new OBJ model/scene imports. Uses more memory. "
+            "Original per-part USD Preview materials are restored; unsupported "
+            "materials are reported. Disable to keep imports packed. "
+            "Solaris remains the recommended/default workflow."
+        )
+        general_form.addRow("OBJ imports", self.obj_unpack_original_materials)
         self.thumbnail_size = QSpinBox()
         self.thumbnail_size.setRange(48, 256)
         self.thumbnail_size.setSuffix(" px")
@@ -265,6 +288,7 @@ class SettingsDialog(QDialog):
             max_resolution=self.max_resolution.currentText(),
             search_order=self.search_order,
             search_filters=self.search_filters,
+            obj_unpack_original_materials=self.obj_unpack_original_materials.isChecked(),
         )
         try:
             if prefs.blender_exe:

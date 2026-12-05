@@ -10,6 +10,7 @@ import uuid
 from functools import lru_cache
 from pathlib import Path
 
+from pxr import Tf, Usd, UsdShade
 from qtpy.QtCore import QObject, Signal
 
 from . import client
@@ -26,6 +27,25 @@ BLENDER_SETTINGS_HELP = (
     "Open Blendkit > Settings > Files and choose a Blender 5+ executable."
 )
 LOG = logging.getLogger(__name__)
+
+
+def _discard_empty_material_export(path):
+    if not path.is_file():
+        return False
+    try:
+        stage = Usd.Stage.Open(str(path))
+    except Tf.ErrorException as exc:
+        raise ValueError(f"Could not read cached material USD: {path}\n{exc}") from exc
+    if stage is None:
+        raise ValueError(f"Could not read cached material USD: {path}")
+    if any(prim.IsA(UsdShade.Material) for prim in stage.Traverse()):
+        return False
+    LOG.warning("Re-exporting cached USD without materials: %s", path)
+    path.unlink()
+    wrapper = path.with_suffix(".usda")
+    if wrapper.is_file():
+        wrapper.unlink()
+    return True
 
 
 class BlenderConfigurationError(ValueError):
@@ -214,6 +234,12 @@ class AssetDownload(QObject):
                 if blend_path is None or not blend_path.is_file():
                     raise ValueError("Client did not return a downloaded .blend file.")
                 output = blend_path.with_suffix(".usd")
+                if self.asset[
+                    "assetType"
+                ] == "material" and _discard_empty_material_export(output):
+                    self.progress.emit(
+                        "Re-exporting material: cached USD contains no materials."
+                    )
                 self.phase = "convert"
                 self.client.operation_requested.emit(
                     self.request_id,
@@ -226,6 +252,9 @@ class AssetDownload(QObject):
                         "params": {
                             "blend_path": str(blend_path),
                             "out_usd": str(output),
+                            "asset_type": self.asset["assetType"],
+                            "asset_name": str(self.asset.get("name") or ""),
+                            "asset_id": str(self.asset.get("id") or ""),
                             "max_resolution": self.prefs.max_resolution,
                             "export_mtlx": True,
                             "normal_map_target": "preserve",

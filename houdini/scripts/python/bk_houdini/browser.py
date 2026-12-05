@@ -1,5 +1,6 @@
 """Dockable Blendkit asset browser."""
 
+import math
 import os
 import uuid
 from pathlib import Path
@@ -12,6 +13,7 @@ from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
@@ -21,6 +23,7 @@ from qtpy.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -90,6 +93,169 @@ def cached_thumbnail(asset, directory):
                 if path.is_file():
                     return path
     return None
+
+
+class AssetDetailDialog(QDialog):
+    """Non-modal asset details, following Maya's thumbnail and metadata layout."""
+
+    author_requested = Signal(object)
+    view_requested = Signal()
+    actions_requested = Signal(object)
+
+    def __init__(self, asset, parent=None, thumb_path=""):
+        super().__init__(parent)
+        self.asset = asset
+        self.setWindowTitle(str(asset.get("name") or "Asset details"))
+        self.setWindowModality(Qt.NonModal)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setMinimumWidth(420)
+        self.resize(520, 460)
+        root = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        content = QVBoxLayout(body)
+        header = QHBoxLayout()
+        self.thumbnail = QLabel()
+        self.thumbnail.setFixedSize(128, 128)
+        self.thumbnail.setAlignment(Qt.AlignCenter)
+        self._set_thumbnail(thumb_path)
+        header.addWidget(self.thumbnail, 0, Qt.AlignTop)
+        self.info = QFormLayout()
+        self.fields = {}
+        author = asset.get("author") or {}
+
+        def row(label, value):
+            widget = QLabel(str(value) if value not in (None, "") else "Not available")
+            widget.setTextFormat(Qt.PlainText)
+            widget.setWordWrap(True)
+            widget.setTextInteractionFlags(
+                Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+            )
+            self.fields[label] = widget
+            self.info.addRow(label, widget)
+
+        row("Name", asset.get("name"))
+        row("Author", author.get("fullName") or asset.get("authorUsername"))
+        row("Type", str(asset.get("assetType") or "").capitalize())
+        row(
+            "Price",
+            "FREE"
+            if asset.get("isFree")
+            else asset.get("priceExVatFormatted") or asset.get("price"),
+        )
+        license_name = str(asset.get("license") or "").lower()
+        row(
+            "License",
+            {
+                "royalty_free": "Royalty Free",
+                "cc_zero": "CC0",
+                "cc-zero": "CC0",
+                "cc0": "CC0",
+                "editorial": "Editorial",
+                "commercial": "Commercial",
+            }.get(license_name, license_name.replace("_", " ").title()),
+        )
+        row("Downloads", asset.get("downloadCount"))
+        average = asset.get("ratingsAverage")
+        count = asset.get("ratingsCount")
+        quality = average.get("quality") if isinstance(average, dict) else average
+        count = count.get("quality") if isinstance(count, dict) else count
+        if quality is None:
+            rating = "Not rated"
+        elif (
+            isinstance(quality, (int, float))
+            and math.isfinite(quality)
+            and 0 <= quality <= 10
+        ):
+            filled = round(quality)
+            rating = "\u2605" * filled + "\u2606" * (10 - filled)
+            rating += f"  {quality:.1f}/10 ({count or 0})"
+        else:
+            rating = "Unavailable (invalid rating)"
+        row("Rating", rating)
+        self.fields["Rating"].setStyleSheet("color: #f5c33b;")
+        header.addLayout(self.info, 1)
+        content.addLayout(header)
+        for label, value in (
+            ("Description", asset.get("description")),
+            ("Tags", ", ".join(str(tag) for tag in asset.get("tags") or [])),
+        ):
+            if value:
+                content.addWidget(QLabel(label))
+                widget = QLabel(str(value))
+                widget.setTextFormat(Qt.PlainText)
+                widget.setWordWrap(True)
+                widget.setTextInteractionFlags(
+                    Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+                )
+                self.fields[label] = widget
+                content.addWidget(widget)
+        content.addStretch()
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+        buttons = QHBoxLayout()
+        if author.get("id"):
+            more = QPushButton("More by this author")
+            more.clicked.connect(lambda: self.author_requested.emit(author["id"]))
+            buttons.addWidget(more)
+        view = QPushButton("View on Blendkit.com")
+        view.setEnabled(bool(asset.get("assetBaseId") or asset.get("id")))
+        view.clicked.connect(self.view_requested)
+        buttons.addWidget(view)
+        actions = QPushButton("Actions...")
+        actions.clicked.connect(
+            lambda: self.actions_requested.emit(
+                actions.mapToGlobal(actions.rect().bottomLeft())
+            )
+        )
+        buttons.addWidget(actions)
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        buttons.addWidget(close)
+        root.addLayout(buttons)
+        margins = root.contentsMargins()
+        content_width = 520 - margins.left() - margins.right() - 2 * scroll.frameWidth()
+        height = (
+            content.totalHeightForWidth(content_width)
+            + buttons.sizeHint().height()
+            + margins.top()
+            + margins.bottom()
+            + root.spacing()
+            + 2 * scroll.frameWidth()
+        )
+        self.resize(520, height)
+
+    def _set_thumbnail(self, path):
+        pixmap = QPixmap(str(path or ""))
+        if pixmap.isNull():
+            pixmap = QPixmap(str(ICONS / "thumbnail_notready.jpg"))
+        self.thumbnail.setPixmap(
+            pixmap.scaled(
+                128, 128, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+            )
+        )
+
+    def _thumbnail(self, asset_id, path):
+        if str(asset_id) in {
+            str(self.asset.get("id") or ""),
+            str(self.asset.get("assetBaseId") or ""),
+        }:
+            self._set_thumbnail(path)
+
+    def show_near(self, position):
+        screen = QApplication.screenAt(position)
+        x, y = position.x() + 12, position.y() + 12
+        if screen:
+            available = screen.availableGeometry()
+            self.resize(
+                min(self.width(), available.width()),
+                min(self.height(), available.height()),
+            )
+            x = max(available.left(), min(x, available.right() - self.width() + 1))
+            y = max(available.top(), min(y, available.bottom() - self.height() + 1))
+        self.move(x, y)
+        self.show()
 
 
 class AssetGrid(QListWidget):
@@ -341,7 +507,7 @@ class Browser(QWidget):
         self.grid.setWordWrap(True)
         self.grid.drag_requested.connect(self._drag_asset)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.grid.customContextMenuRequested.connect(self._context_menu)
+        self.grid.customContextMenuRequested.connect(self._show_details)
         self.grid.itemDoubleClicked.connect(self._open_asset)
         self.load_timer = QTimer(self)
         self.load_timer.setSingleShot(True)
@@ -351,7 +517,10 @@ class Browser(QWidget):
         scrollbar.rangeChanged.connect(self._schedule_load_more)
         layout.addWidget(self.grid, 1)
         bottom = QHBoxLayout()
-        self.status = QLabel("Drag an asset into Solaris to place it.")
+        self.status = QLabel(
+            "Solaris / MaterialX is recommended. OBJ supports basic USD geometry and materials."
+        )
+        self.status.setWordWrap(True)
         self.status.setWordWrap(True)
         bottom.addWidget(self.status, 1)
         self.more = QPushButton("Load more")
@@ -505,7 +674,7 @@ class Browser(QWidget):
         self.next_url = next_url
         self.more.setEnabled(bool(self.next_url))
         self.status.setText(
-            f"{result.get('count', self.grid.count())} results. Drag to place; right-click for options."
+            f"{result.get('count', self.grid.count())} results. Drag to place; right-click for details."
         )
         self._schedule_load_more()
 
@@ -541,7 +710,7 @@ class Browser(QWidget):
         if not QDesktopServices.openUrl(QUrl(url)):
             self.status.setText("Could not open the Blendkit asset page.")
 
-    def _place_asset(self, item, dragging=False):
+    def _place_asset(self, item, dragging=False, context="solaris"):
         from . import placement
         from .download import BlenderConfigurationError
 
@@ -550,6 +719,7 @@ class Browser(QWidget):
                 item.data(Qt.UserRole),
                 source=self.grid if dragging else None,
                 item=item,
+                context=context,
             )
         except BlenderConfigurationError as exc:
             self.status.setText("Configure Blender before placing assets.")
@@ -568,21 +738,59 @@ class Browser(QWidget):
             hou.ui.displayMessage(str(exc), severity=hou.severityType.Error)
 
     def _drag_asset(self, item):
-        self._place_asset(item, dragging=True)
+        self._place_asset(item, dragging=True, context=None)
 
-    def _context_menu(self, position):
+    def _show_details(self, position):
         item = self.grid.itemAt(position)
+        if item is None:
+            return
+        asset = item.data(Qt.UserRole)
+        directory = (
+            Path(self.prefs.cache_dir()) / f"{asset.get('assetType') or 'model'}_search"
+        )
+        dialog = AssetDetailDialog(
+            asset, self, cached_thumbnail(asset, directory) or ""
+        )
+        # Keep dialog actions independent of tiles deleted by subsequent searches.
+        dialog.item = QListWidgetItem()
+        dialog.item.setData(Qt.UserRole, asset)
+        dialog.view_requested.connect(lambda: self._open_asset(dialog.item))
+
+        def search_author(author_id):
+            self._search_author(author_id)
+            dialog.close()
+
+        dialog.author_requested.connect(search_author)
+        dialog.actions_requested.connect(
+            lambda global_position: self._context_menu(
+                self.grid.viewport().mapFromGlobal(global_position), item=dialog.item
+            )
+        )
+        self.client.thumbnail.connect(dialog._thumbnail)
+        dialog.show_near(self.grid.viewport().mapToGlobal(position))
+
+    def _context_menu(self, position, *, item=None):
+        item = item if item is not None else self.grid.itemAt(position)
         if item is None:
             return
         asset = item.data(Qt.UserRole)
         menu = QMenu(self)
         place = menu.addAction(
-            "Assign Material in Solaris"
+            "Assign Material in Solaris (Recommended)"
             if asset["assetType"] == "material"
-            else "Place in Solaris"
+            else "Place in Solaris (Recommended)"
         )
+        menu.setDefaultAction(place)
         place.setEnabled(asset.get("canDownload", True) != 0)
         place.triggered.connect(lambda: self._place_asset(item))
+        obj_place = menu.addAction(
+            "Assign Basic Material in OBJ"
+            if asset["assetType"] == "material"
+            else "Place in OBJ (Basic)"
+        )
+        obj_place.setEnabled(asset.get("canDownload", True) != 0)
+        obj_place.triggered.connect(lambda: self._place_asset(item, context="obj"))
+        menu.addSeparator()
         view = menu.addAction("View on Blendkit.com")
         view.triggered.connect(lambda: self._open_asset(item))
         author = asset.get("author") or {}

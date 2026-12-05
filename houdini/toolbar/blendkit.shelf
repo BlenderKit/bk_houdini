@@ -2,9 +2,19 @@
 <shelfDocument>
   <toolshelf name="blendkit" label="Blendkit">
     <memberTool name="blendkit_import_usd"/>
+    <memberTool name="blendkit_import_obj_usd"/>
+    <memberTool name="blendkit_restore_obj_materials"/>
   </toolshelf>
-  <tool name="blendkit_import_usd" label="Import Blendkit USD" icon="LOP_reference">
+  <tool name="blendkit_import_usd" label="Import USD in Solaris (Recommended)" icon="LOP_reference">
     <script scriptType="python"><![CDATA[import bk_houdini.import_usd
 bk_houdini.import_usd.choose_and_import()]]></script>
+  </tool>
+  <tool name="blendkit_import_obj_usd" label="Import USD in OBJ (Basic)" icon="OBJ_geo">
+    <script scriptType="python"><![CDATA[import bk_houdini.import_usd
+bk_houdini.import_usd.choose_and_import(context="obj")]]></script>
+  </tool>
+  <tool name="blendkit_restore_obj_materials" label="Restore Original Materials in OBJ (Basic)" icon="SHOP_material">
+    <script scriptType="python"><![CDATA[import bk_houdini.obj_material
+bk_houdini.obj_material.restore_selected_original_materials()]]></script>
   </tool>
 </shelfDocument>

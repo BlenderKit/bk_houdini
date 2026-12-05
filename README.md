@@ -1,12 +1,17 @@
 # Blendkit for Houdini (proof of concept)
 
-This is an early Houdini 22+ integration targeting Solaris USD/MaterialX.
+This is an early Houdini 22+ integration. **Solaris USD/MaterialX is the default
+and recommended workflow.** Objects is a basic alternative for packed-USD
+geometry and native viewport/Mantra materials.
 The Blendkit menu opens a dockable browser with anonymous model, material and
 scene search, thumbnails, price and lock badges, and basic browser settings.
 Search and thumbnails use the shared Blendkit Client. Double-click an asset
 to open its Blendkit page. More results load as the browser fills and scrolls.
-Right-click an asset to place it, assign its material, open its gallery page,
-search for more by its author or copy its ID.
+Right-click a browser thumbnail to open a non-modal asset detail view, as in Maya:
+thumbnail, author, description, tags, price, license, downloads and average rating.
+Author search and the asset website are available directly; **Actions...** retains
+the Solaris/OBJ placement, copy-ID and cancel controls. Locked assets can still
+be inspected, but their placement actions remain disabled.
 
 The browser's **Order** menu matches Blender/Maya: default relevance/recent
 uploads, newest/oldest, bookmarks, score, complexity and quality in either
@@ -21,10 +26,104 @@ pages preserve the server's ordering. **Reset filters** clears the filters
 without changing the selected order. Account-only filters (my assets/bookmarks)
 are not available until login is implemented.
 
+## OBJ placement
+
+Switch an open scene viewer to Objects (`/obj`, or an OBJ subnet). Drag a
+model/scene thumbnail into the viewer, or use **Place in OBJ (Basic)**
+and click to place. The existing wheel rotation, surface-normal alignment,
+cancellation, green bbox/Proxor guides, forward arrow and download-progress
+effects are shared with Solaris. Surface picking uses the visible object's
+native SOP geometry in world space, unpacking packed geometry in memory for
+ray casting and caching it until the geometry, frame or object transform changes.
+An empty viewport or a missed geometry ray uses the Y=0 ground plane. OBJ
+placement does not call the LOP-only world-position/normal query.
+
+Each asset creates an independent, asset-named Geometry OBJ containing
+**USD Import -> axis/units Transform** source SOPs referencing the downloaded USD.
+By default, new OBJ imports also add **Unpack** and restore the original per-part
+materials using native basic shaders. **Settings > General > OBJ imports >
+Unpack and assign original materials in OBJ** is enabled by default, including
+for existing preferences. Disable it to keep new imports packed and restore
+materials manually later. This affects both OBJ placement and the OBJ menu/shelf
+import, not existing objects or Solaris; unpacking uses more memory.
+The OBJ transform controls placement. Source USD axes and
+metersPerUnit are converted to Y-up and the Houdini hip-file Unit Length,
+including placement inside transformed OBJ subnets. Names, comments and
+`blendkit.*` identity metadata are retained, including after saving/reloading.
+The default menu/shelf import targets Solaris regardless of the active viewer.
+Use the separate **Import USD in OBJ (Basic)** action for OBJ geometry.
+
+### Basic OBJ materials
+
+Drag a material onto a visible Geometry OBJ, or choose **Assign Basic Material
+in OBJ** and click the object. Empty ground is not a material target. Assignment
+uses the same shared Client download/export as Maya, translating its universal
+USD Preview Surface fallback into a native Houdini **Principled Shader** in
+`/mat` and **Material SOPs**. The preview mesh is not imported. Separate display
+and render SOP branches remain separate.
+Like Maya, the export request supplies the material's type, name and ID so the
+shared exporter first binds it to a preview mesh. Old cached USD exports with no
+materials are removed and regenerated automatically; the original `.blend` and
+valid cached material exports are preserved.
+
+Packed objects require confirmation via **Unpack and Assign** before downloading.
+This adds native recursive **Unpack** SOPs before assignment; original source
+nodes, downloaded USD, object transforms and model identity are preserved.
+Unpacked geometry uses more memory. Cancelling does not start a download.
+Drag polling is suspended during confirmation so dialog clicks cannot trigger
+another drop or close the placement session. Closing the viewer/session while
+confirming aborts the download safely.
+The object is checked again after conversion, including its session identity,
+so deleted/replaced or non-editable targets are not assigned accidentally.
+
+Basic support includes color, emission, metallic, roughness, IOR, clearcoat,
+standard image textures, tangent normal maps and RGB-channel height maps for
+native Mantra displacement. Height-map scale/bias and source/hip units are
+converted to the Principled Shader's displacement controls; geometry remains
+undisplaced in the SOP network. Texture channels/color spaces
+are retained; opacity maps must use the base-color texture's alpha. Textured
+objects need a native `uv` attribute (the standard USD `st` UV set), and image
+textures must share one UV transform. Standalone assignments reject unsupported
+networks, missing textures or UVs without changing the previous assignment or
+leaving partial nodes. The native viewport is approximate; emission textures work in Mantra but
+are not displayed by the tested Houdini viewport. **Use Solaris for full
+MaterialX, procedural materials and complex displacement networks.**
+
+Original materials are restored automatically for new OBJ imports by default,
+without a per-import unpack confirmation. For previously imported objects, or
+after assigning a replacement material, select one imported Geometry OBJ and use
+**Blendkit > Restore Original Materials in OBJ (Basic)** (also on the shelf).
+Confirm **Unpack and Restore** if it is still packed. The action translates each
+supported original material once and restores its per-part/face-subset bindings,
+including after assigning a different material to the whole object. It preserves
+source nodes, geometry edits, transforms, model identity and separate display/render
+branches. Keep the native `usdmaterialpath` primitive attribute when editing geometry;
+missing provenance or source files abort restoration without changing assignments.
+Materials without a supported USD Preview fallback keep their current assignments
+and are reported without blocking dialogs: a short note on the Geometry OBJ,
+the full report in its `blendkit.obj_material_report` user data and the log.
+Repeated restoration replaces the old note, and a fully successful restoration
+clears stale warnings. No substitute materials are invented.
+Automatic imports still unpack geometry if it has no materials or all materials
+are unsupported. The manual restore action fails without changes if none can be
+restored. Full original MaterialX fidelity remains a Solaris workflow.
+When placement finishes, the previous viewer state is restored even if import
+changes the current node/tool, so viewport interaction does not require Esc.
+
+Lights and cameras are not created as native OBJ nodes.
+SOP-level placement inside a Geometry object is not supported yet.
+
 ## Solaris placement
 
+Models/scenes are independent **Reference -> Transform** branches feeding one
+native **Merge LOP** named `blendkit_assets`. Subsequent imports reuse it rather
+than extending a single asset chain. Existing scene nodes remain untouched as
+the base input; previously created/custom chains are not automatically rewired.
+Material assignment remains downstream of the composed scene, and later model
+imports preserve those bindings. The shared merge is recognized after save/reload.
+
 Switch an open scene viewer to Solaris (`/stage`) before placing an asset.
-Drag a thumbnail into that viewer and release, or choose **Place in Solaris**
+Drag a thumbnail into that viewer and release, or choose **Place in Solaris (Recommended)**
 from its context menu and click in the viewport. The wheel rotates in 15-degree
 steps; Escape or right-click cancels. The asset context menu also cancels an
 active placement/download. Only one placement can run at a time.
@@ -48,7 +147,8 @@ The Client runs its existing Blender-to-USD recipe, as in Maya, with MaterialX
 export enabled. Set a Blender 5+ executable and texture resolution under
 **Blendkit Settings > Files**. An empty executable uses `BLENDER_PATH` or the
 Client's stored executable. Models/scenes create Reference and Transform LOPs;
-materials create a material reference and Assign Material LOP for the picked
+materials (the primary **Assign Material in Solaris (Recommended)** action)
+create a material reference and Assign Material LOP for the picked
 primitive. USD and MaterialX networks remain in the stage. The existing shelf
 tool can also reference an already-converted USD file.
 

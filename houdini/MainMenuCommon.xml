@@ -14,9 +14,19 @@ bk_houdini.browser.open_browser()]]></scriptCode>
 bk_houdini.settings.open_settings()]]></scriptCode>
       </scriptItem>
       <scriptItem id="h.blendkit_import_usd">
-        <label>Import Blendkit USD...</label>
+        <label>Import USD in Solaris (Recommended)...</label>
         <scriptCode><![CDATA[import bk_houdini.import_usd
 bk_houdini.import_usd.choose_and_import()]]></scriptCode>
+      </scriptItem>
+      <scriptItem id="h.blendkit_import_obj_usd">
+        <label>Import USD in OBJ (Basic)...</label>
+        <scriptCode><![CDATA[import bk_houdini.import_usd
+bk_houdini.import_usd.choose_and_import(context="obj")]]></scriptCode>
+      </scriptItem>
+      <scriptItem id="h.blendkit_restore_obj_materials">
+        <label>Restore Original Materials in OBJ (Basic)...</label>
+        <scriptCode><![CDATA[import bk_houdini.obj_material
+bk_houdini.obj_material.restore_selected_original_materials()]]></scriptCode>
       </scriptItem>
     </subMenu>
   </menuBar>

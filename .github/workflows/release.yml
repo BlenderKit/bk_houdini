@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main for manual stable releases
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Stable releases must be run from main."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Determine release channel
+        id: channel
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            CHANNEL="stable"
+          else
+            CHANNEL="alpha"
+          fi
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      - uses: pdm-project/setup-pdm@v4
+        with:
+          python-version: '3.13'
+          cache: true
+
+      - name: Install locked build dependencies
+        run: pdm install --group dev --frozen-lockfile
+
+      - name: Vendor pure Python dependencies
+        run: pdm run python dev.py vendor
+
+      - name: Validate release tooling
+        run: |
+          pdm run ruff check .
+          pdm run python -m unittest discover -s tests -p test_dev.py -k Release
+
+      - name: Reserve an unused timestamped version
+        id: version
+        run: |
+          for attempt in {1..12}; do
+            VERSION=$(pdm run python -c "import dev; print(dev.compute_version('${{ steps.channel.outputs.channel }}'))")
+            set +e
+            git show-ref --verify --quiet "refs/tags/v$VERSION"
+            STATUS=$?
+            set -e
+            if [ "$STATUS" = 1 ]; then
+              echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [ "$STATUS" != 0 ]; then
+              exit "$STATUS"
+            fi
+            echo "v$VERSION already exists; waiting for the next UTC minute."
+            sleep 10
+          done
+          echo "::error::Could not allocate an unused release version."
+          exit 1
+
+      - name: Build release with published signed Client
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pdm run python dev.py release --channel "${{ steps.channel.outputs.channel }}" --version "${{ steps.version.outputs.version }}"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ steps.version.outputs.version }}"
+          name: "Blendkit-Houdini ${{ steps.version.outputs.version }}"
+          prerelease: ${{ steps.channel.outputs.channel == 'alpha' }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            Blendkit-Houdini **${{ steps.version.outputs.version }}** (${{ steps.channel.outputs.channel }}).
+
+            - Commit: ${{ github.sha }}
+            - Requires Houdini 22+ and Blender 5+ (installed separately).
+            - Solaris USD/MaterialX is the recommended/default workflow.
+
+            **Install:** extract `blendkit.json` and the `blendkit` directory together
+            into your Houdini user preferences `packages` directory, then restart Houdini.
+            Do not enable the live-source development package at the same time.
+            QtPy, Proxor and the published signed Client binaries/tools are bundled.
+          files: |
+            out/blendkit-houdini-${{ steps.version.outputs.version }}.zip
+            out/SHA256SUMS.txt

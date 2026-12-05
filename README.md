@@ -168,7 +168,7 @@ when saving Settings. The validated path is passed to the conversion recipe,
 rather than waiting for conversion to discover a missing Blender.
 
 This slice supports anonymous downloads of unlocked assets. Login, purchases,
-full feature parity and automated releases are not implemented.
+and full feature parity are not implemented.
 The Proxor submodule remains inside the Houdini Python package.
 
 ## Run from source
@@ -214,6 +214,34 @@ editors that save by replacing files still work. Restart Houdini after registeri
 `blendkit.json` and the `blendkit` directory into the Houdini user preferences
 `packages` directory and restart Houdini. The proof-of-concept archive includes
 the locally built Client for the build host only, not Blender conversion tools.
+
+### Releases
+
+As in Maya, every merge/push to `main` publishes a versioned **alpha prerelease**.
+Manually running the **Release** workflow from `main` publishes a **stable release**.
+Versions use the project's major/minor version plus a UTC `YYMMDDHHmm` timestamp,
+with `-alpha` on prereleases. The archive embeds its version, channel, build time
+and Git commit; `bk_houdini.__version__` reports the installed version.
+Queued builds wait for an unused UTC minute if that version's tag already exists,
+so rapid merges do not overwrite an earlier release.
+
+Release archives bundle QtPy, Proxor and all platform Client binaries/tools from
+the published signed `BlenderKit/bk_client` release, following the submodule's
+major/minor series. They never ship locally built Client binaries or local Client
+settings. Each release includes `SHA256SUMS.txt` and installation instructions.
+Houdini 22+ and Blender 5+ must be installed separately.
+
+To build locally after project setup:
+
+```
+pdm run python dev.py release --channel alpha
+pdm run python dev.py release --channel stable --client-build <signed-bk_client.zip>
+```
+
+`--client-build` (or `BLENDKIT_CLIENT_BINARIES`) accepts a previously downloaded
+published Client bundle; otherwise the builder downloads it from GitHub.
+CI checks out both submodules recursively, installs locked dependencies and tests
+release tooling without requiring a licensed Houdini installation.
 
 Run **Test Houdini integration (hython)** in VS Code to exercise the browser,
 settings, download lifecycle, ray casting and USD composition with the installed

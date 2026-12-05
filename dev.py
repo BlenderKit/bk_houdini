@@ -1,16 +1,22 @@
 """Build a Houdini package or register a live-source development package."""
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import tomllib
+import urllib.request
 import zipfile
+from datetime import UTC, datetime
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent
 DEV_PACKAGE = ROOT / "out" / "dev" / "blendkit_dev.json"
@@ -19,6 +25,16 @@ PROXOR_SOURCE = PROXOR_DIR / "src"
 LIB_DIR = ROOT / "houdini" / "scripts" / "python" / "bk_houdini" / "lib"
 CLIENT_DIR = ROOT / "houdini" / "client"
 CLIENT_SOURCE = ROOT / "bk_client" / "client"
+CLIENT_RELEASE_REPO = "BlenderKit/bk_client"
+CLIENT_RELEASE_ASSET = "bk_client.zip"
+CLIENT_BINARIES = (
+    "bk_client-windows-x86_64.exe",
+    "bk_client-windows-arm64.exe",
+    "bk_client-linux-x86_64",
+    "bk_client-linux-arm64",
+    "bk_client-macos-x86_64",
+    "bk_client-macos-arm64",
+)
 
 
 def client_path(version: str) -> Path:
@@ -190,6 +206,11 @@ def build() -> Path:
             "Blendkit Client binary is missing; run Build Blendkit Client."
         )
     output = ROOT / "out" / "blendkit-houdini-poc.zip"
+    _write_package(output)
+    return output
+
+
+def _write_package(output, *, client_bundle=None, build_info=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.write(ROOT / "LICENSE", "LICENSE")
@@ -203,6 +224,17 @@ def build() -> Path:
                 and PROXOR_DIR not in path.parents
                 and "__pycache__" not in path.parts
                 and path.suffix != ".pyc"
+                and (client_bundle is None or CLIENT_DIR not in path.parents)
+                and (
+                    build_info is None
+                    or path
+                    != ROOT
+                    / "houdini"
+                    / "scripts"
+                    / "python"
+                    / "bk_houdini"
+                    / "_build_version.py"
+                )
             ):
                 archive.write(
                     path, Path("blendkit") / path.relative_to(ROOT / "houdini")
@@ -213,6 +245,203 @@ def build() -> Path:
                 Path("blendkit/scripts/python/bk_houdini")
                 / path.relative_to(PROXOR_SOURCE),
             )
+        if client_bundle is not None:
+            with zipfile.ZipFile(client_bundle) as bundle:
+                version, members = _client_bundle_contents(bundle)
+                archive.writestr("blendkit/client/RESOLVED_VERSION", f"v{version}\n")
+                for member, relative in members:
+                    target = zipfile.ZipInfo(f"blendkit/client/v{version}/{relative}")
+                    target.create_system = 3
+                    mode = (
+                        0o755
+                        if relative in CLIENT_BINARIES and not relative.endswith(".exe")
+                        else 0o644
+                    )
+                    target.external_attr = (stat.S_IFREG | mode) << 16
+                    archive.writestr(
+                        target, bundle.read(member), compress_type=zipfile.ZIP_DEFLATED
+                    )
+        if build_info is not None:
+            archive.writestr(
+                "blendkit/scripts/python/bk_houdini/_build_version.py",
+                "# Generated at release build time.\n"
+                + "".join(f"{key} = {value!r}\n" for key, value in build_info.items()),
+            )
+            archive.writestr(
+                "INSTALL.txt",
+                f"Blendkit for Houdini {build_info['VERSION']} ({build_info['CHANNEL']})\n\n"
+                "Requires Houdini 22+ and Blender 5+ (installed separately).\n"
+                "Extract blendkit.json and the blendkit directory together into your\n"
+                "Houdini user preferences packages directory, then restart Houdini.\n"
+                "Do not enable the live-source dev package at the same time.\n"
+                "Solaris USD/MaterialX is the recommended/default workflow.\n"
+                "QtPy, Proxor and the published Client binaries/tools are bundled.\n",
+            )
+
+
+def _client_bundle_contents(bundle):
+    names = set(bundle.namelist())
+    version_file = next(
+        (name for name in ("client/VERSION", "VERSION") if name in names), None
+    )
+    if version_file is None:
+        raise ValueError("Client bundle is missing VERSION.")
+    version = bundle.read(version_file).decode("utf-8").strip().lstrip("v")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError(f"Invalid Client bundle version: {version}")
+    members = []
+    seen = set()
+    for member in bundle.infolist():
+        if member.is_dir():
+            continue
+        name = member.filename
+        relative = name.removeprefix("client/")
+        if (
+            "\\" in name
+            or PurePosixPath(name).is_absolute()
+            or ".." in PurePosixPath(name).parts
+            or ":" in relative
+            or not relative
+        ):
+            raise ValueError(f"Invalid Client bundle path: {name}")
+        if relative in seen:
+            raise ValueError(f"Duplicate Client bundle path: {relative}")
+        seen.add(relative)
+        members.append((member, relative))
+    available = {relative for member, relative in members if member.file_size > 0}
+    missing = set(CLIENT_BINARIES) - available
+    if missing:
+        raise ValueError(
+            f"Client bundle is missing binaries: {', '.join(sorted(missing))}"
+        )
+    if "tools/export_usd.py" not in available:
+        raise ValueError("Client bundle is missing tools/export_usd.py.")
+    return version, members
+
+
+def compute_version(channel, explicit=None):
+    if channel not in {"alpha", "stable"}:
+        raise ValueError(f"Invalid release channel: {channel}")
+    if explicit is not None:
+        pattern = r"\d+\.\d+\.\d{10}" + ("-alpha" if channel == "alpha" else "")
+        if not re.fullmatch(pattern, explicit):
+            raise ValueError(f"Invalid {channel} release version: {explicit}")
+        return explicit
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = project["project"]["version"]
+    match = re.fullmatch(r"(\d+\.\d+)\.\d+", version)
+    if match is None:
+        raise ValueError(f"Invalid project version: {version}")
+    stamp = datetime.now(UTC).strftime("%y%m%d%H%M")
+    return f"{match[1]}.{stamp}" + ("-alpha" if channel == "alpha" else "")
+
+
+def _github_json(path):
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "Blendkit-Houdini",
+    }
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{CLIENT_RELEASE_REPO}/{path}", headers=headers
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.load(response)
+
+
+def download_client_release(destination):
+    pin = (CLIENT_SOURCE / "VERSION").read_text(encoding="utf-8").strip()
+    match = re.fullmatch(r"(\d+\.\d+)\.\d+", pin)
+    if match is None:
+        raise ValueError(f"Invalid Client version: {pin}")
+    pattern = re.compile(rf"^v{re.escape(match[1])}\.(\d+)$")
+    releases = _github_json("releases?per_page=100")
+    candidates = [
+        (int(found[1]), release)
+        for release in releases
+        if not release.get("draft")
+        and not release.get("prerelease")
+        and (found := pattern.fullmatch(release.get("tag_name", "")))
+    ]
+    if not candidates:
+        raise RuntimeError(f"No published Client release found for {match[1]}.*")
+    published = max(candidates, key=lambda candidate: candidate[0])[1]
+    asset = next(
+        (
+            asset
+            for asset in published.get("assets", [])
+            if asset["name"] == CLIENT_RELEASE_ASSET
+        ),
+        None,
+    )
+    if asset is None:
+        raise RuntimeError(
+            f"Client release {published['tag_name']} has no {CLIENT_RELEASE_ASSET}."
+        )
+    print(
+        f"Downloading published Client {published['tag_name']} ({CLIENT_RELEASE_ASSET})"
+    )
+    request = urllib.request.Request(
+        asset["browser_download_url"], headers={"User-Agent": "Blendkit-Houdini"}
+    )
+    with (
+        urllib.request.urlopen(request, timeout=120) as response,
+        destination.open("wb") as output,
+    ):
+        shutil.copyfileobj(response, output)
+    digest = asset.get("digest")
+    if (
+        digest is not None
+        and digest != "sha256:" + hashlib.sha256(destination.read_bytes()).hexdigest()
+    ):
+        raise ValueError("Downloaded Client bundle checksum does not match GitHub.")
+    with zipfile.ZipFile(destination) as bundle:
+        version, _ = _client_bundle_contents(bundle)
+    if f"v{version}" != published["tag_name"]:
+        raise ValueError("Client bundle version does not match its release tag.")
+
+
+def release(channel="alpha", client_build=None, *, version=None):
+    """Package the published signed Client, never the local development binaries."""
+    require_proxor()
+    require_vendor()
+    version = compute_version(channel, version)
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    info = {
+        "VERSION": version,
+        "CHANNEL": channel,
+        "BUILD_TIME": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "GIT_COMMIT": commit,
+    }
+    output = ROOT / "out" / f"blendkit-houdini-{version}.zip"
+    with tempfile.TemporaryDirectory() as directory:
+        local = client_build or os.environ.get("BLENDKIT_CLIENT_BINARIES")
+        if local:
+            bundle_path = Path(local).expanduser().resolve()
+            if bundle_path.is_dir():
+                bundle_path /= CLIENT_RELEASE_ASSET
+        else:
+            bundle_path = Path(directory) / CLIENT_RELEASE_ASSET
+            download_client_release(bundle_path)
+        with zipfile.ZipFile(bundle_path) as bundle:
+            _client_bundle_contents(bundle)
+        try:
+            _write_package(output, client_bundle=bundle_path, build_info=info)
+        except Exception:
+            output.unlink(missing_ok=True)
+            raise
+    checksum = hashlib.sha256(output.read_bytes()).hexdigest()
+    (output.parent / "SHA256SUMS.txt").write_text(
+        f"{checksum}  {output.name}\n", encoding="utf-8"
+    )
     return output
 
 
@@ -252,6 +481,18 @@ def main() -> None:
     subparsers.add_parser("build")
     subparsers.add_parser("vendor")
     subparsers.add_parser("client")
+    release_parser = subparsers.add_parser("release")
+    release_parser.add_argument(
+        "--channel", choices=("alpha", "stable"), default="alpha"
+    )
+    release_parser.add_argument(
+        "--client-build",
+        type=Path,
+        help="Published signed bk_client.zip or its directory",
+    )
+    release_parser.add_argument(
+        "--version", help="Override the timestamped release version"
+    )
     for command in ("register", "unregister"):
         subparser = subparsers.add_parser(command)
         subparser.add_argument(
@@ -261,6 +502,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "build":
         print(f"Built {build()}")
+    elif args.command == "release":
+        print(f"Built {release(args.channel, args.client_build, version=args.version)}")
     elif args.command == "vendor":
         vendor()
         print(f"Vendored QtPy dependencies in {LIB_DIR}")

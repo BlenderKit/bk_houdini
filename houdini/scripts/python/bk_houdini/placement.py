@@ -34,6 +34,44 @@ STATE_NAME = "blendkit_placement"
 OBJ_STATE_NAME = "blendkit_placement_obj"
 _registered = False
 _active = None
+# Override cursors this module pushed. Qt keeps a stack, so a missed pop would
+# leave the dragged thumbnail as the mouse cursor for the rest of the session.
+_cursor_depth = 0
+
+
+def push_drag_cursor(pixmap):
+    """Show *pixmap* as the mouse cursor while an asset is dragged."""
+    global _cursor_depth
+    QApplication.setOverrideCursor(QCursor(pixmap, 16, 16))
+    _cursor_depth += 1
+
+
+def restore_drag_cursor(minimum=0):
+    """Pop every drag cursor pushed here (at least *minimum*), returning the default cursor."""
+    global _cursor_depth
+    for _ in range(max(_cursor_depth, minimum)):
+        try:
+            QApplication.restoreOverrideCursor()
+        except RuntimeError:
+            LOG.debug("Could not restore the override cursor.", exc_info=True)
+            break
+    _cursor_depth = 0
+
+
+def _end_drag_input(session):
+    """Detach drag input and return the default cursor; safe to call repeatedly."""
+    session.timer.stop()
+    if session.dragging:
+        session.dragging = False
+        try:
+            QApplication.instance().removeEventFilter(session)
+        except RuntimeError:
+            LOG.debug("Could not remove the drag event filter.", exc_info=True)
+    if session.cursor_set:
+        session.cursor_set = False
+        restore_drag_cursor(minimum=1)
+
+
 BLENDKIT_GREEN = (0.0, 1.0, 0.0)
 PROXOR_WIRE = (1.0, 0.92, 0.42)
 
@@ -602,6 +640,10 @@ class Session(QObject):
         except (OSError, ValueError, RuntimeError, hou.Error) as exc:
             LOG.exception("Could not update the placement cursor.")
             self.fail(str(exc))
+        except Exception as exc:
+            # The timer would raise again every 33 ms with the cursor still overridden.
+            LOG.exception("Unexpected placement error.")
+            self.fail(str(exc) or type(exc).__name__)
 
     def _update_cursor(self):
         if self.closed or self.dropped or self.drop_pending:
@@ -641,6 +683,15 @@ class Session(QObject):
     def eventFilter(self, watched, event):
         if not self.dragging or self.closing or self.drop_pending:
             return False
+        try:
+            return self._drag_event(event)
+        except Exception:
+            # An exception here repeats on every event: end the drag instead of trapping the mouse.
+            LOG.exception("Blendkit drag failed; cancelling the placement.")
+            self.close()
+            return False
+
+    def _drag_event(self, event):
         if (
             event.type() == QEvent.MouseButtonRelease
             and event.button() == Qt.LeftButton
@@ -695,13 +746,7 @@ class Session(QObject):
         self.drop_pending = True
         try:
             # Modal dialogs run Qt events; detach drag input before showing one.
-            self.timer.stop()
-            if self.dragging:
-                QApplication.instance().removeEventFilter(self)
-                self.dragging = False
-            if self.cursor_set:
-                QApplication.restoreOverrideCursor()
-                self.cursor_set = False
+            _end_drag_input(self)
             if self.is_material and not self.is_solaris:
                 try:
                     target = hou.node(self.material_target)
@@ -798,13 +843,7 @@ class Session(QObject):
             return
         self.closed = True
         self.closing = True
-        self.timer.stop()
-        if self.dragging:
-            QApplication.instance().removeEventFilter(self)
-            self.dragging = False
-        if self.cursor_set:
-            QApplication.restoreOverrideCursor()
-            self.cursor_set = False
+        _end_drag_input(self)
         self.job.cancel()
         self.client.cancel_requested.emit(self.proxor_request)
         try:
@@ -891,6 +930,15 @@ class State:
 
 def start(asset, source=None, item=None, *, context="solaris"):
     global _active, _registered
+    if _active and (_active.closed or _active.closing):
+        _active = None  # a session that failed mid-close must not block new placements
+    if _active and not _active.dropped:
+        # A new drag starts with a click in the browser, so an undropped session lost its release.
+        _active.message("Cancelled.")
+        _active.close()
+        _active = None
+    # Clear any cursor a broken session left behind before showing a new one.
+    restore_drag_cursor()
     if _active:
         raise RuntimeError("Finish or cancel the current Blendkit placement first.")
     if asset.get("canDownload", True) == 0:
@@ -951,7 +999,7 @@ def start(asset, source=None, item=None, *, context="solaris"):
     try:
         session.begin(source is not None)
         if source is not None and item is not None:
-            QApplication.setOverrideCursor(QCursor(item.icon().pixmap(64, 64), 16, 16))
+            push_drag_cursor(item.icon().pixmap(64, 64))
             session.cursor_set = True
         return session
     except Exception:

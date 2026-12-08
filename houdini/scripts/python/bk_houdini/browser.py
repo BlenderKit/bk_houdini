@@ -12,10 +12,12 @@ from qtpy.QtCore import QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from qtpy.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from qtpy.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -593,6 +595,131 @@ class AssetGrid(QListWidget):
         super().mouseReleaseEvent(event)
 
 
+# Same look as the Maya panel, so the DCC add-ons feel like one product.
+BRAND_BLUE = "#2a6bd6"
+STRIP_NAVY = "#334066"
+HEADER_STYLE = (
+    f"QWidget#BKBrandHeader {{ background-color: {BRAND_BLUE};"
+    " border-bottom: 1px solid #1d4f9e; }"
+    "QLabel#BKBrandText { color: white; font-size: 13px; font-weight: 600; }"
+    "QToolButton#BKHeaderButton, QPushButton#BKHeaderButton { color: white;"
+    " border: none; background: transparent; padding: 0 4px; }"
+    "QToolButton#BKHeaderButton:hover, QPushButton#BKHeaderButton:hover"
+    " { color: #d6e4ff; }"
+    "QToolButton#BKHeaderButton::menu-indicator { image: none; }"
+)
+PILL_STYLE = (
+    "QPushButton { border: 1px solid #555; border-radius: 11px; padding: 0 8px;"
+    " color: #aaa; font-size: 11px; background: transparent; }"
+    "QPushButton:checked { background: #0078d4; border-color: #0078d4;"
+    " color: white; }"
+)
+FILTER_TOGGLE_STYLE = (
+    "QPushButton { text-align: left; padding: 3px 8px; color: #c8d0e0;"
+    f" font-size: 11px; border: none; background: {STRIP_NAVY}; }}"
+    "QPushButton:hover { color: #ffffff; }"
+)
+GRID_STYLE = (
+    "QListWidget { background: #1e1e1e; border: none; }"
+    "QListWidget::item { background: #252525; border-radius: 4px;"
+    " color: #dedede; }"
+    "QListWidget::item:hover { background: #2f2f2f; }"
+    "QListWidget::item:selected { background: #2f3d5c; color: white; }"
+)
+
+
+class BrandHeader(QWidget):
+    """Blue title strip with the Blendkit logo, as at the top of the Maya panel."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("BKBrandHeader")
+        self.setFixedHeight(36)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(HEADER_STYLE)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.setSpacing(8)
+        logo = QLabel()
+        pixmap = QPixmap(str(ICONS / "blendkit_logo.png"))
+        if not pixmap.isNull():
+            logo.setPixmap(
+                pixmap.scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            )
+        row.addWidget(logo)
+        text = QLabel("Blendkit")
+        text.setObjectName("BKBrandText")
+        row.addWidget(text)
+        row.addStretch()
+        self.account_button = QToolButton()
+        self.account_button.setObjectName("BKHeaderButton")
+        self.account_button.setPopupMode(QToolButton.InstantPopup)
+        self.account_button.setCursor(Qt.PointingHandCursor)
+        row.addWidget(self.account_button)
+        self.settings_button = QPushButton("\u2699")
+        self.settings_button.setObjectName("BKHeaderButton")
+        self.settings_button.setToolTip("Open Blendkit settings")
+        self.settings_button.setCursor(Qt.PointingHandCursor)
+        self.settings_button.setFixedSize(24, 24)
+        self.settings_button.setStyleSheet("font-size: 16px;")
+        row.addWidget(self.settings_button)
+
+
+class TypePills(QWidget):
+    """Asset-type pill buttons with the small QComboBox API the browser uses."""
+
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.row = QHBoxLayout(self)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(4)
+        self.row.addStretch()
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.group.idToggled.connect(self._toggled)
+        self.values = []
+
+    def addItem(self, label, value):
+        pill = QPushButton(label)
+        pill.setCheckable(True)
+        pill.setFixedHeight(22)
+        pill.setCursor(Qt.PointingHandCursor)
+        pill.setStyleSheet(PILL_STYLE)
+        index = len(self.values)
+        self.values.append(value)
+        self.group.addButton(pill, index)
+        self.row.insertWidget(index, pill)
+        if index == 0:
+            pill.setChecked(True)
+
+    def count(self):
+        return len(self.values)
+
+    def currentIndex(self):
+        return self.group.checkedId()
+
+    def currentData(self):
+        index = self.currentIndex()
+        return self.values[index] if 0 <= index < len(self.values) else None
+
+    def itemData(self, index):
+        return self.values[index]
+
+    def findData(self, value):
+        return self.values.index(value) if value in self.values else -1
+
+    def setCurrentIndex(self, index):
+        button = self.group.button(index)
+        if button is not None and not button.isChecked():
+            button.setChecked(True)
+
+    def _toggled(self, index, checked):
+        if checked and not self.signalsBlocked():
+            self.currentIndexChanged.emit(index)
+
+
 class SearchFilters(QWidget):
     changed = Signal()
 
@@ -600,14 +727,22 @@ class SearchFilters(QWidget):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.toggle = QPushButton("Filters")
+        layout.setSpacing(0)
+        self.toggle = QPushButton()
         self.toggle.setCheckable(True)
+        self.toggle.setFlat(True)
+        self.toggle.setStyleSheet(FILTER_TOGGLE_STYLE)
         layout.addWidget(self.toggle)
         self.body = QWidget()
+        self.body.setObjectName("BKFiltersBody")
+        self.body.setAttribute(Qt.WA_StyledBackground, True)
+        self.body.setStyleSheet("QWidget#BKFiltersBody { background: #252525; }")
         self.form = QFormLayout(self.body)
+        self.form.setContentsMargins(12, 6, 12, 8)
         layout.addWidget(self.body)
         self.body.hide()
         self.toggle.toggled.connect(self.body.setVisible)
+        self.toggle.toggled.connect(self._update_label)
         self.quality = QSpinBox()
         self.quality.setRange(0, 10)
         self.quality.setSpecialValueText("Any")
@@ -719,7 +854,7 @@ class SearchFilters(QWidget):
             self.form.setRowVisible(row, asset_type in types)
         self._update_label()
 
-    def _update_label(self):
+    def _update_label(self, *_args):
         count = int(self.quality.value() > 0)
         count += sum(
             combo.currentIndex() > 0 and self.form.isRowVisible(combo)
@@ -733,7 +868,9 @@ class SearchFilters(QWidget):
             enabled.isChecked() and self.form.isRowVisible(row)
             for enabled, _, _, row, _, _ in self.ranges.values()
         )
-        self.toggle.setText(f"Filters ({count} active)" if count else "Filters")
+        arrow = "\u25bc" if self.toggle.isChecked() else "\u25b6"
+        suffix = f"  ({count} active)" if count else ""
+        self.toggle.setText(f"{arrow}  Filters{suffix}")
 
     def _changed(self):
         self._update_label()
@@ -786,39 +923,50 @@ class Browser(QWidget):
             self.prefs_error = str(exc)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.header = BrandHeader()
+        self.header.settings_button.clicked.connect(settings.open_settings)
+        self.account_button = self.header.account_button
+        layout.addWidget(self.header)
+
+        # Plain panel background, as in Maya: only the Filters strip is navy.
+        search_strip = QWidget()
+        strip_layout = QVBoxLayout(search_strip)
+        strip_layout.setContentsMargins(6, 6, 6, 4)
+        strip_layout.setSpacing(4)
         search_row = QHBoxLayout()
-        self.back = QToolButton()
-        self.back.setArrowType(Qt.LeftArrow)
+        self.back = QPushButton("\u25c0")
         self.back.setToolTip("Previous search")
         self.back.clicked.connect(lambda: self._navigate(-1))
-        self.forward = QToolButton()
-        self.forward.setArrowType(Qt.RightArrow)
+        self.forward = QPushButton("\u25b6")
         self.forward.setToolTip("Next search")
         self.forward.clicked.connect(lambda: self._navigate(1))
-        search_row.addWidget(self.back)
-        search_row.addWidget(self.forward)
+        for button in (self.back, self.forward):
+            button.setFixedWidth(24)
+            search_row.addWidget(button)
         self.query = QLineEdit()
-        self.query.setPlaceholderText("Search Blendkit")
+        self.query.setPlaceholderText("Search Blendkit assets\u2026")
         self.query.returnPressed.connect(self.search)
         search_row.addWidget(self.query, 1)
-        self.asset_type = QComboBox()
-        for label, value in ASSET_TYPES:
-            self.asset_type.addItem(label, value)
-        search_row.addWidget(self.asset_type)
-        self.category = QComboBox()
-        self.category.setToolTip("Category")
-        self.category.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        search_row.addWidget(self.category)
         search_button = QPushButton("Search")
+        search_button.setFixedWidth(62)
         search_button.clicked.connect(self.search)
         search_row.addWidget(search_button)
-        settings_button = QPushButton("Settings")
-        settings_button.clicked.connect(settings.open_settings)
-        search_row.addWidget(settings_button)
-        layout.addLayout(search_row)
+        strip_layout.addLayout(search_row)
+        self.asset_type = TypePills()
+        for label, value in ASSET_TYPES:
+            self.asset_type.addItem(label, value)
+        strip_layout.addWidget(self.asset_type)
+        layout.addWidget(search_strip)
+
+        self.filters = SearchFilters(self.prefs.search_filters)
+        layout.addWidget(self.filters)
 
         options_row = QHBoxLayout()
-        options_row.addWidget(QLabel("Order"))
+        options_row.setContentsMargins(8, 4, 8, 4)
+        order_label = QLabel("Order")
+        options_row.addWidget(order_label)
         self.order = QComboBox()
         for value, label in settings.SEARCH_ORDERS:
             self.order.addItem(label, value)
@@ -826,6 +974,7 @@ class Browser(QWidget):
         self.order.setToolTip(
             "Default uses relevance for keywords and recent uploads otherwise."
         )
+        order_label.setBuddy(self.order)
         options_row.addWidget(self.order, 1)
         self.free_first = QCheckBox("Free first")
         self.free_first.setToolTip(
@@ -833,12 +982,23 @@ class Browser(QWidget):
         )
         self.free_first.setChecked(self.prefs.search_free_only)
         options_row.addWidget(self.free_first)
-        self.account_button = QToolButton()
-        self.account_button.setPopupMode(QToolButton.InstantPopup)
-        options_row.addWidget(self.account_button)
         layout.addLayout(options_row)
-        self.filters = SearchFilters(self.prefs.search_filters)
-        layout.addWidget(self.filters)
+
+        self.category_row = QWidget()
+        category_layout = QHBoxLayout(self.category_row)
+        category_layout.setContentsMargins(8, 0, 8, 4)
+        category_label = QLabel("Category")
+        category_layout.addWidget(category_label)
+        self.category = QComboBox()
+        self.category.setToolTip("Narrow results to a Blendkit category")
+        category_label.setBuddy(self.category)
+        category_layout.addWidget(self.category, 1)
+        layout.addWidget(self.category_row)
+
+        separator = QFrame()
+        separator.setFrameShape(QFrame.HLine)
+        separator.setStyleSheet("color: #333;")
+        layout.addWidget(separator)
         self.filter_timer = QTimer(self)
         self.filter_timer.setSingleShot(True)
         self.filter_timer.setInterval(300)
@@ -867,6 +1027,8 @@ class Browser(QWidget):
         self.grid.setResizeMode(QListView.Adjust)
         self.grid.setMovement(QListView.Static)
         self.grid.setWordWrap(True)
+        self.grid.setSpacing(6)
+        self.grid.setStyleSheet(GRID_STYLE)
         self.grid.drag_requested.connect(self._drag_asset)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_details)
@@ -879,11 +1041,12 @@ class Browser(QWidget):
         scrollbar.rangeChanged.connect(self._schedule_load_more)
         layout.addWidget(self.grid, 1)
         bottom = QHBoxLayout()
+        bottom.setContentsMargins(8, 4, 8, 6)
         self.status = QLabel(
             "Solaris / MaterialX is recommended. OBJ supports basic USD geometry and materials."
         )
         self.status.setWordWrap(True)
-        self.status.setWordWrap(True)
+        self.status.setStyleSheet("color: #888;")
         bottom.addWidget(self.status, 1)
         self.more = QPushButton("Load more")
         self.more.setEnabled(False)
@@ -947,7 +1110,7 @@ class Browser(QWidget):
             self.category.addItem(label, slug)
         index = self.category.findData(current)
         self.category.setCurrentIndex(max(index, 0))
-        self.category.setVisible(self.category.count() > 1)
+        self.category_row.setVisible(self.category.count() > 1)
         self.category.blockSignals(False)
 
     def _category_changed(self):

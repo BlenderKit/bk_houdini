@@ -1857,6 +1857,9 @@ class BrowserTests(unittest.TestCase):
                 QTest.qWait(50)
                 self.assertEqual(len(requests), 1)
                 widget.show()
+                # Windows rescales a new top-level window by the display's scale
+                # factor when it is shown; restore the size this test is about.
+                widget.resize(1500, 900)
                 QTest.qWait(50)
                 self.assertEqual(len(requests), 2)
                 self.assertEqual(requests[-1][-1], "page-2")

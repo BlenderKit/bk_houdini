@@ -930,12 +930,8 @@ class Browser(QWidget):
         self.account_button = self.header.account_button
         layout.addWidget(self.header)
 
+        # Plain panel background, as in Maya: only the Filters strip is navy.
         search_strip = QWidget()
-        search_strip.setObjectName("BKSearchStrip")
-        search_strip.setAttribute(Qt.WA_StyledBackground, True)
-        search_strip.setStyleSheet(
-            f"QWidget#BKSearchStrip {{ background: {STRIP_NAVY}; }}"
-        )
         strip_layout = QVBoxLayout(search_strip)
         strip_layout.setContentsMargins(6, 6, 6, 4)
         strip_layout.setSpacing(4)

@@ -2758,6 +2758,82 @@ class PlacementTests(unittest.TestCase):
                 parent.destroy()
 
 
+class DragCursorTests(unittest.TestCase):
+    def tearDown(self):
+        from bk_houdini import placement
+
+        placement._active = None
+        placement._cursor_depth = 0
+
+    def test_restore_pops_every_pushed_cursor(self):
+        from bk_houdini import placement
+
+        with (
+            patch.object(placement.QApplication, "setOverrideCursor") as push,
+            patch.object(placement.QApplication, "restoreOverrideCursor") as pop,
+        ):
+            placement.push_drag_cursor(QPixmap(4, 4))
+            placement.push_drag_cursor(QPixmap(4, 4))
+            placement.restore_drag_cursor()
+            placement.restore_drag_cursor()
+        self.assertEqual(push.call_count, 2)
+        self.assertEqual(pop.call_count, 2)
+        self.assertEqual(placement._cursor_depth, 0)
+
+    def test_new_drag_cancels_stuck_session_and_restores_cursor(self):
+        from bk_houdini import placement
+
+        stuck = Mock(closed=False, closing=False, dropped=False)
+        placement._active = stuck
+        placement._cursor_depth = 1
+        with (
+            patch.object(placement.QApplication, "restoreOverrideCursor") as pop,
+            patch.object(placement.hou, "ui", create=True) as ui,
+        ):
+            ui.curDesktop.return_value.currentPaneTabs.return_value = []
+            with self.assertRaises(RuntimeError):
+                placement.start({"assetType": "model"})
+        stuck.close.assert_called_once()
+        pop.assert_called_once()
+        self.assertIsNone(placement._active)
+
+    def test_running_download_still_blocks_and_closed_session_does_not(self):
+        from bk_houdini import placement
+
+        placement._active = Mock(closed=False, closing=False, dropped=True)
+        with self.assertRaisesRegex(RuntimeError, "Finish or cancel"):
+            placement.start({"assetType": "model"})
+        placement._active = Mock(closed=True, closing=True, dropped=True)
+        with patch.object(placement.hou, "ui", create=True) as ui:
+            ui.curDesktop.return_value.currentPaneTabs.return_value = []
+            with self.assertRaisesRegex(RuntimeError, "Open an Objects"):
+                placement.start({"assetType": "model"})
+
+    def test_drag_event_error_ends_drag_instead_of_trapping_mouse(self):
+        from bk_houdini import placement
+
+        session = Mock(dragging=True, closing=False, drop_pending=False)
+        session._drag_event.side_effect = AttributeError("boom")
+        with self.assertLogs(placement.LOG, "ERROR"):
+            self.assertFalse(placement.Session.eventFilter(session, None, Mock()))
+        session.close.assert_called_once()
+
+    def test_end_drag_input_restores_cursor_once(self):
+        from bk_houdini import placement
+
+        session = Mock(dragging=True, cursor_set=True)
+        app = Mock()
+        with (
+            patch.object(placement.QApplication, "instance", return_value=app),
+            patch.object(placement.QApplication, "restoreOverrideCursor") as pop,
+        ):
+            placement._end_drag_input(session)
+            placement._end_drag_input(session)
+        pop.assert_called_once()
+        app.removeEventFilter.assert_called_once_with(session)
+        self.assertFalse(session.cursor_set)
+
+
 class FakeAccountBridge(QObject):
     task_received = Signal(object)
     login_url = Signal(str)

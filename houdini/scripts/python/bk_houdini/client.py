@@ -17,7 +17,7 @@ from pathlib import Path
 from qtpy.QtCore import QObject, QThread, QTimer, Signal, Slot
 
 CLIENT_PORTS = (62485, 65425, 55428, 49452, 35452, 25152, 5152, 1234)
-DEV_VERSION = "0.1.0"
+DEV_VERSION = "1.0.0"
 ROOT = Path(__file__).resolve().parents[3]
 ACTIVE_POLL_MS = 400
 IDLE_POLL_MS = 2000

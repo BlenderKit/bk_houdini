@@ -92,18 +92,20 @@ def cursor_position():
 
 def _geometry(vertices, stride, closed):
     geometry = hou.Geometry()
-    for offset in range(0, len(vertices), stride):
-        primitive = geometry.createPolygon(is_closed=closed)
-        points = []
-        for position in vertices[offset : offset + stride]:
-            if not all(math.isfinite(value) for value in position):
-                raise ValueError("Preview contains non-finite coordinates.")
-            point = geometry.createPoint()
-            point.setPosition(position)
-            points.append(point)
+    vertices = [tuple(position) for position in vertices]
+    if not vertices:
+        return geometry
+    if not all(map(math.isfinite, itertools.chain.from_iterable(vertices))):
+        raise ValueError("Preview contains non-finite coordinates.")
+    # Bulk creation: per-point Python calls stall the viewport on large previews.
+    geometry.createPoints(vertices)
+    faces = []
+    for offset in range(0, len(vertices) - stride + 1, stride):
+        face = range(offset, offset + stride)
         # Houdini polygon winding is opposite to Blender/USD's right-handed winding.
-        for point in reversed(points) if closed else points:
-            primitive.addVertex(point)
+        faces.append(tuple(reversed(face)) if closed else tuple(face))
+    if faces:
+        geometry.createPolygons(faces, closed)
     return geometry
 
 
@@ -126,7 +128,8 @@ def bbox_geometry(asset, meters_per_unit=1.0):
         ):
             raise ValueError("Invalid asset bounds.")
     except (KeyError, TypeError, ValueError, IndexError):
-        LOG.warning(
+        # Not an error: a warning reaches stderr and pops Houdini's console mid-drag.
+        LOG.info(
             "Asset %s has no usable bounds; using a 1m preview box.", asset.get("name")
         )
         lower, upper = (-0.5, 0, -0.5), (0.5, 1, 0.5)
@@ -157,8 +160,9 @@ def _colored_geometry(source, color, alpha=1.0):
     geometry.merge(source)
     geometry.addAttrib(hou.attribType.Point, "Cd", color)
     geometry.addAttrib(hou.attribType.Point, "Alpha", alpha)
-    geometry.setPointFloatAttribValues("Cd", color * len(geometry.points()))
-    geometry.setPointFloatAttribValues("Alpha", (alpha,) * len(geometry.points()))
+    count = int(geometry.intrinsicValue("pointcount"))
+    geometry.setPointFloatAttribValues("Cd", color * count)
+    geometry.setPointFloatAttribValues("Alpha", (alpha,) * count)
     return geometry
 
 
@@ -275,27 +279,30 @@ def usd_collision_geometry(prim, time):
         indices = mesh.GetFaceVertexIndicesAttr().Get(time)
         if positions is None or counts is None or indices is None:
             raise ValueError(f"USD mesh has no topology: {prim.GetPath()}")
+        counts, indices = list(counts), list(indices)
         if (
-            any(count < 3 for count in counts)
+            (counts and min(counts) < 3)
             or sum(counts) != len(indices)
-            or any(index < 0 or index >= len(positions) for index in indices)
+            or (indices and (min(indices) < 0 or max(indices) >= len(positions)))
         ):
             raise ValueError(f"USD mesh has invalid topology: {prim.GetPath()}")
         geometry = hou.Geometry()
-        points = geometry.createPoints([tuple(point) for point in positions])
-        offset = 0
+        # numpy (bundled with Houdini) converts Vt arrays ~70x faster than per-point tuples.
+        import numpy
+
+        geometry.createPoints(numpy.asarray(positions, dtype=float).tolist())
         holes = set(mesh.GetHoleIndicesAttr().Get(time) or [])
         left_handed = mesh.GetOrientationAttr().Get(time) == "leftHanded"
+        faces = []
+        offset = 0
         for face_index, count in enumerate(counts):
-            face = list(indices[offset : offset + count])
+            face = indices[offset : offset + count]
             offset += count
-            if face_index in holes:
-                continue
-            polygon = geometry.createPolygon()
-            if not left_handed:
-                face.reverse()
-            for index in face:
-                polygon.addVertex(points[index])
+            if face_index not in holes:
+                faces.append(tuple(face if left_handed else reversed(face)))
+        # Bulk creation: building a large collider face by face froze the drag.
+        if faces:
+            geometry.createPolygons(faces)
     elif prim.IsA(UsdGeom.Cube):
         geometry = hou.Geometry()
         size = UsdGeom.Cube(prim).GetSizeAttr().Get(time)
@@ -363,6 +370,8 @@ class Session(QObject):
         self.closed = False
         self.dragging = False
         self.cursor_set = False
+        self.last_cursor = None
+        self.guide_state = None
         self.material_target = ""
         self.material_target_id = None
         self.material_unpack_allowed = False
@@ -515,7 +524,8 @@ class Session(QObject):
             self.mesh.setGeometry(
                 bbox_progress_geometry(self.bounds, self.progress_amount)
             )
-        self._update_guides()
+        # New preview geometry needs a redraw even when the transform is unchanged.
+        self._update_guides(force=True)
 
     def _proxor_task(self, request_id, task):
         if self.closing or request_id != self.proxor_request:
@@ -650,6 +660,12 @@ class Session(QObject):
             return
         rectangle = self.viewer.qtScreenGeometry()
         cursor_x, cursor_y = cursor_position()
+        # The poll runs every 33 ms; re-picking a still cursor only costs frames.
+        cursor = (cursor_x, cursor_y, rectangle.x(), rectangle.y(), rectangle.height())
+        if cursor == self.last_cursor:
+            self._check_release()
+            return
+        self.last_cursor = cursor
         if not rectangle.contains(cursor_x, cursor_y):
             self.valid = False
             self._update_guides()
@@ -721,17 +737,22 @@ class Session(QObject):
         )
         self.update(viewport, x, y)
 
-    def _update_guides(self):
+    def _update_guides(self, force=False):
         transform = placement_transform(self.position, self.normal, self.yaw)
+        show_guides = bool(self.valid and not self.is_material)
+        show_mesh = show_guides and bool(
+            self.proxor_loaded or self.progress_amount is not None
+        )
+        # Redrawing the viewport for an unchanged preview is what made drags stutter.
+        state = (transform.asTuple(), show_guides, show_mesh)
+        if not force and state == self.guide_state:
+            return
+        self.guide_state = state
         for drawable in (self.lines, self.mesh, self.arrow):
             drawable.setTransform(transform)
-        self.lines.show(self.valid and not self.is_material)
-        self.arrow.show(self.valid and not self.is_material)
-        self.mesh.show(
-            self.valid
-            and not self.is_material
-            and (self.proxor_loaded or self.progress_amount is not None)
-        )
+        self.lines.show(show_guides)
+        self.arrow.show(show_guides)
+        self.mesh.show(show_mesh)
         self.viewer.curViewport().draw()
 
     def drop(self):

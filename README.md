@@ -14,9 +14,9 @@
 
 </div>
 
-> **Status:** soft alpha.
+> **Status:** 1.0.
 
-This is an early Houdini 22+ integration. **Solaris USD/MaterialX is the default
+This is the Houdini 22+ integration. **Solaris USD/MaterialX is the default
 and recommended workflow.** Objects is a basic alternative for packed-USD
 geometry and native viewport/Mantra materials.
 The Blendkit menu opens a dockable browser with model, material, scene and HDRI

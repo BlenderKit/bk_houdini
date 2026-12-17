@@ -23,6 +23,9 @@ The Blendkit menu opens a dockable browser with model, material, scene and HDRI
 search, categories, thumbnails, price, lock and bookmark badges, and settings.
 Search and thumbnails use the shared Blendkit Client. Double-click an asset
 to open its Blendkit page. More results load as the browser fills and scrolls.
+The **Collections** tab lists asset collections (all, or bookmarked with the
+Bookmarked filter); click one to browse and place its models, materials, scenes
+and HDRIs, and use **◀ Collections** to go back.
 Right-click a browser thumbnail to open a non-modal asset detail view, as in Maya:
 thumbnail, author, description, tags, price, license, downloads and average rating.
 Author search and the asset website are available directly; **Actions...** retains

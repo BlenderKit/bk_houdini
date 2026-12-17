@@ -1,14 +1,16 @@
 """Dockable Blendkit asset browser."""
 
+import logging
 import math
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import hou
-from qtpy.QtCore import QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
+from qtpy.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from qtpy.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from qtpy.QtWidgets import (
     QApplication,
@@ -36,8 +38,9 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from . import auth, client, settings
+from . import asset_collections, auth, client, settings
 
+LOG = logging.getLogger(__name__)
 ICONS = Path(__file__).parent / "data" / "icons"
 VERIFY_ICONS = {
     "ready": "vs_ready.png",
@@ -52,7 +55,13 @@ ASSET_TYPES = (
     ("Materials", "material"),
     ("Scenes", "scene"),
     ("HDRIs", "hdr"),
+    ("Collections", asset_collections.ASSET_TYPE),
 )
+PLACEABLE_TYPES = tuple(
+    value for _, value in ASSET_TYPES if value != asset_collections.ASSET_TYPE
+)
+"""Asset types an open collection's assets are searched in."""
+COLLECTION_ASSETS = ",".join(PLACEABLE_TYPES)
 CLIPBOARD_TYPES = ("model", "material", "scene", "hdr")
 WORK_HOURS = {
     "model": (0, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50, 100, 150, 200, 250),
@@ -512,11 +521,52 @@ class BookmarkBadgeDelegate(QStyledItemDelegate):
         asset = index.data(Qt.UserRole)
         if not isinstance(asset, dict) or not asset.get("id"):
             return
+        if asset.get("assetType") == asset_collections.ASSET_TYPE:
+            return
         if not self.can_bookmark():
             return
         marked = self.is_bookmarked(asset["id"])
         if marked or option.state & QStyle.State_MouseOver:
             painter.drawPixmap(self.badge_rect(option, index), self.icons[marked])
+
+
+def is_collection(item):
+    asset = item.data(Qt.UserRole) if item is not None else None
+    return (
+        isinstance(asset, dict)
+        and asset.get("assetType") == asset_collections.ASSET_TYPE
+    )
+
+
+def thumbnail_dirs(cache_dir, asset):
+    """Thumbnail caches an asset's thumbnail may be in: its type's, then collections'."""
+    root = Path(cache_dir)
+    return (
+        root / f"{asset.get('assetType') or 'model'}_search",
+        root / f"{client.search_cache_name(COLLECTION_ASSETS)}_search",
+    )
+
+
+def find_thumbnail(cache_dir, asset):
+    for directory in thumbnail_dirs(cache_dir, asset):
+        found = cached_thumbnail(asset, directory)
+        if found:
+            return found
+    return None
+
+
+class _CollectionSignals(QObject):
+    """Delivers collection listings and covers from worker threads to the UI thread."""
+
+    listed = Signal(
+        str, object
+    )  # (request id, (collections, count, next url) or error text)
+    cover = Signal(str, str)  # (collection uuid, file path)
+
+
+_collection_pool = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="bk_collections"
+)
 
 
 class AssetGrid(QListWidget):
@@ -546,6 +596,8 @@ class AssetGrid(QListWidget):
     def bookmark_badge_at(self, position):
         """The item whose bookmark badge is under *position*, or None."""
         item = self.itemAt(position)
+        if item is not None and is_collection(item):
+            return None
         if item is not None and self.bookmark_badge_rect(item).contains(position):
             return item
         return None
@@ -913,6 +965,12 @@ class Browser(QWidget):
         self.history = []
         self.history_index = -1
         self.navigating = False
+        # Collections tab: the collection whose assets are shown (None lists them).
+        self.open_collection = None
+        self.search_asset_type = "model"
+        self.collection_signals = _CollectionSignals(self)
+        self.collection_signals.listed.connect(self._collections_listed)
+        self.collection_signals.cover.connect(self._collection_cover)
         self.last_clipboard = ""
         self.hdri_jobs = []
         try:
@@ -1014,6 +1072,19 @@ class Browser(QWidget):
         self._update_account()
         QApplication.clipboard().dataChanged.connect(self._check_clipboard)
 
+        self.collection_header = QWidget()
+        collection_row = QHBoxLayout(self.collection_header)
+        collection_row.setContentsMargins(6, 4, 6, 4)
+        self.collection_back = QPushButton("\u25c0 Collections")
+        self.collection_back.setToolTip("Back to the list of collections")
+        self.collection_back.clicked.connect(lambda: self._set_collection(None))
+        collection_row.addWidget(self.collection_back)
+        self.collection_title = QLabel()
+        self.collection_title.setStyleSheet("color: #dedede; font-weight: bold;")
+        collection_row.addWidget(self.collection_title, 1)
+        self.collection_header.hide()
+        layout.addWidget(self.collection_header)
+
         self.grid = AssetGrid()
         self.grid.setItemDelegate(
             BookmarkBadgeDelegate(
@@ -1033,6 +1104,7 @@ class Browser(QWidget):
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_details)
         self.grid.itemDoubleClicked.connect(self._open_asset)
+        self.grid.itemClicked.connect(self._item_clicked)
         self.load_timer = QTimer(self)
         self.load_timer.setSingleShot(True)
         self.load_timer.timeout.connect(self._check_scroll_threshold)
@@ -1184,16 +1256,11 @@ class Browser(QWidget):
     def _refresh_icons(self):
         for item in self.items.values():
             asset = item.data(Qt.UserRole)
-            directory = (
-                Path(self.prefs.cache_dir()) / f"{asset.get('assetType')}_search"
-            )
-            item.setIcon(
-                thumbnail_icon(
-                    asset,
-                    cached_thumbnail(asset, directory) or "",
-                    self.prefs.thumbnail_size,
-                )
-            )
+            if is_collection(item):
+                path = asset.get("cover") or ""
+            else:
+                path = find_thumbnail(self.prefs.cache_dir(), asset) or ""
+            item.setIcon(thumbnail_icon(asset, path, self.prefs.thumbnail_size))
 
     def _resize_grid(self):
         size = self.prefs.thumbnail_size
@@ -1243,6 +1310,7 @@ class Browser(QWidget):
         self._request(False)
 
     def _asset_type_changed(self):
+        self._close_collection()
         self.filters.set_asset_type(self.asset_type.currentData())
         self.category.blockSignals(True)
         self.category.setCurrentIndex(0)
@@ -1298,14 +1366,139 @@ class Browser(QWidget):
             self.items.clear()
             self.next_url = ""
             self._push_history()
+        asset_type = self.asset_type.currentData()
+        if asset_type == asset_collections.ASSET_TYPE:
+            if self.open_collection is None:
+                self.search_asset_type = asset_type
+                self._list_collections(append)
+                return
+            # An open collection: its assets of every type Houdini can place.
+            asset_type = COLLECTION_ASSETS
+            options["category"] = ""
+            options["filters"] = {
+                **options["filters"],
+                **asset_collections.search_filters(self.open_collection["id"]),
+            }
+        self.search_asset_type = asset_type
         self.client.search_requested.emit(
             self.request_id,
             self.query.text().strip(),
-            self.asset_type.currentData(),
+            asset_type,
             options,
             self.prefs.cache_dir(),
             self.next_url if append else "",
         )
+
+    # Collections -------------------------------------------------------------
+
+    def _list_collections(self, append):
+        """List collections on a worker thread: all of them, or the bookmarked ones."""
+        bookmarked = self.filters.bookmarked.isChecked()
+        if bookmarked and not self.account.logged_in:
+            self.loading = False
+            self.status.setText("Log in to see your bookmarked collections.")
+            return
+        if append:
+            url = asset_collections.page_url(self.next_url)
+        else:
+            url = asset_collections.list_url(
+                "bookmarked" if bookmarked else "all", self.query.text()
+            )
+        self.status.setText("Loading collections...")
+        request_id = self.request_id
+        api_key = client.api_key()
+        signals = self.collection_signals
+
+        def run():
+            try:
+                result = asset_collections.fetch_listing(url, api_key)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                result = str(exc)
+            try:
+                signals.listed.emit(request_id, result)
+            except RuntimeError:
+                pass  # the browser was closed meanwhile
+
+        _collection_pool.submit(run)
+
+    def _collections_listed(self, request_id, result):
+        if request_id != self.request_id:
+            return
+        self.loading = False
+        if isinstance(result, str):
+            self.auto_load = False
+            self.status.setText(f"Could not load collections: {result}")
+            self.more.setEnabled(bool(self.next_url))
+            return
+        collections, count, next_url = result
+        api_key = client.api_key()
+        for collection in collections:
+            name = f"{collection['name']} ({collection['itemCount']})"
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, collection)
+            item.setToolTip(
+                asset_collections.tooltip(collection) + "\n\nClick to open."
+            )
+            item.setIcon(thumbnail_icon({}, "", self.prefs.thumbnail_size))
+            self.grid.addItem(item)
+            self.items[collection["id"]] = item
+            _collection_pool.submit(self._fetch_cover, collection["id"], api_key)
+        self.next_url = next_url
+        self.more.setEnabled(bool(next_url))
+        self.status.setText(
+            f"{count} collections. Click one to see its assets."
+            if self.grid.count()
+            else "No collections found."
+        )
+        self._schedule_load_more()
+
+    def _fetch_cover(self, collection_id, api_key):
+        """Worker thread: download a collection cover."""
+        directory = Path(self.prefs.cache_dir()) / "collection_search"
+        try:
+            path = asset_collections.fetch_cover(
+                collection_id, str(directory), PLACEABLE_TYPES, api_key
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            LOG.debug("Collection cover failed for %s: %s", collection_id, exc)
+            return
+        if path:
+            try:
+                self.collection_signals.cover.emit(collection_id, path)
+            except RuntimeError:
+                pass
+
+    def _collection_cover(self, collection_id, path):
+        item = self.items.get(collection_id)
+        if item is not None and is_collection(item):
+            collection = item.data(Qt.UserRole)
+            item.setData(Qt.UserRole, {**collection, "cover": path})
+            item.setIcon(
+                thumbnail_icon(
+                    {"price": asset_collections.price_label(collection)},
+                    path,
+                    self.prefs.thumbnail_size,
+                )
+            )
+
+    def _item_clicked(self, item):
+        if is_collection(item):
+            self._set_collection(item.data(Qt.UserRole))
+
+    def _close_collection(self):
+        self.open_collection = None
+        self.collection_header.hide()
+
+    def _set_collection(self, collection):
+        """Show a collection's assets, or with None the list of collections."""
+        if collection is None:
+            self._close_collection()
+        else:
+            self.open_collection = collection
+            self.collection_title.setText(collection.get("name", ""))
+            self.collection_header.show()
+        self.query.clear()
+        self.search()
 
     def _results(self, request_id, result):
         if request_id != self.request_id:
@@ -1320,8 +1513,11 @@ class Browser(QWidget):
             self._error(request_id, "Blendkit returned an invalid next page.")
             return
         self.loading = False
-        asset_type = self.asset_type.currentData()
-        directory = Path(self.prefs.cache_dir()) / f"{asset_type}_search"
+        asset_type = self.search_asset_type
+        directory = (
+            Path(self.prefs.cache_dir())
+            / f"{client.search_cache_name(asset_type)}_search"
+        )
         for asset in result["results"]:
             if not isinstance(asset, dict):
                 continue
@@ -1343,9 +1539,16 @@ class Browser(QWidget):
                 self.items[str(asset_id)] = item
         self.next_url = next_url
         self.more.setEnabled(bool(self.next_url))
-        self.status.setText(
-            f"{result.get('count', self.grid.count())} results. Drag to place; right-click for details."
-        )
+        if self.open_collection is not None and not self.grid.count():
+            self.status.setText(
+                "This collection has no assets that can be used in Houdini."
+                if not self.query.text().strip()
+                else "No results in this collection."
+            )
+        else:
+            self.status.setText(
+                f"{result.get('count', self.grid.count())} results. Drag to place; right-click for details."
+            )
         self._schedule_load_more()
 
     def _thumbnail(self, asset_id, path):
@@ -1368,6 +1571,8 @@ class Browser(QWidget):
             self.more.setEnabled(bool(self.next_url))
 
     def _open_asset(self, item):
+        if is_collection(item):
+            return  # a single click already opened it
         asset = item.data(Qt.UserRole)
         asset_id = asset.get("assetBaseId") or asset.get("id")
         if not asset_id:
@@ -1433,18 +1638,34 @@ class Browser(QWidget):
             hou.ui.displayMessage(str(exc), severity=hou.severityType.Error)
 
     def _drag_asset(self, item):
+        if is_collection(item):
+            return  # collections are opened, not placed
         self._place_asset(item, dragging=True, context=None)
+
+    def _collection_menu(self, item, position):
+        collection = item.data(Qt.UserRole)
+        menu = QMenu(self)
+        open_action = menu.addAction("Open Collection")
+        menu.setDefaultAction(open_action)
+        open_action.triggered.connect(lambda: self._set_collection(collection))
+        view = menu.addAction("View on Blendkit.com")
+        view.triggered.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl(asset_collections.page_on_website(collection["id"]))
+            )
+        )
+        menu.exec(self.grid.viewport().mapToGlobal(position))
 
     def _show_details(self, position):
         item = self.grid.itemAt(position)
         if item is None:
             return
+        if is_collection(item):
+            self._collection_menu(item, position)
+            return
         asset = item.data(Qt.UserRole)
-        directory = (
-            Path(self.prefs.cache_dir()) / f"{asset.get('assetType') or 'model'}_search"
-        )
         dialog = AssetDetailDialog(
-            asset, self, cached_thumbnail(asset, directory) or ""
+            asset, self, find_thumbnail(self.prefs.cache_dir(), asset) or ""
         )
         # Keep dialog actions independent of tiles deleted by subsequent searches.
         dialog.item = QListWidgetItem()
@@ -1539,6 +1760,14 @@ class Browser(QWidget):
             self._set_bookmark(asset["id"], not marked)
 
     def _search_author(self, author_id):
+        if self.asset_type.currentData() == asset_collections.ASSET_TYPE:
+            # Author searches list assets, not collections.
+            self._close_collection()
+            self.asset_type.blockSignals(True)
+            self.asset_type.setCurrentIndex(self.asset_type.findData("model"))
+            self.asset_type.blockSignals(False)
+            self.filters.set_asset_type("model")
+            self._update_categories()
         self.query.setText(f"author_id:{author_id}")
         self.search()
 

@@ -93,6 +93,11 @@ def launch_arguments(binary, port, options):
     return arguments
 
 
+def search_cache_name(asset_type):
+    """Thumbnail cache name of a search; several types (a collection) share one."""
+    return "collection_assets" if "," in asset_type else asset_type
+
+
 def build_search_url(server, query, asset_type, free_first, next_url="", options=None):
     if next_url:
         return next_url
@@ -323,7 +328,7 @@ class _Worker(QObject):
             parsed = urllib.parse.urlsplit(server)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise ValueError("Blendkit Client returned an invalid server URL.")
-            tempdir = Path(cache_dir) / f"{asset_type}_search"
+            tempdir = Path(cache_dir) / f"{search_cache_name(asset_type)}_search"
             tempdir.mkdir(parents=True, exist_ok=True)
             body = {
                 "PREFS": {

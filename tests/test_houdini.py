@@ -2865,6 +2865,182 @@ class FakeBrowserBridge(FakeAccountBridge):
     thumbnail = Signal(str, str)
 
 
+COLLECTIONS = [
+    {
+        "assetType": "collection",
+        "id": "u1",
+        "assetBaseId": "u1",
+        "name": "Sofas",
+        "itemCount": 3,
+    },
+    {
+        "assetType": "collection",
+        "id": "u2",
+        "assetBaseId": "u2",
+        "name": "Lamps",
+        "itemCount": 1,
+    },
+]
+
+
+class CollectionTests(unittest.TestCase):
+    def setUp(self):
+        from bk_houdini import asset_collections, auth, browser, client, settings
+
+        self.app = QApplication.instance() or QApplication([])
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.bridge = FakeBrowserBridge()
+        self.requests = []
+        self.bridge.search_requested.connect(lambda *args: self.requests.append(args))
+        self.listings = []
+
+        def fetch_listing(url, api_key=""):
+            self.listings.append(url)
+            return list(COLLECTIONS), 2, ""
+
+        self.patches = [
+            patch.object(
+                auth, "_session_path", return_value=self.root / "session.json"
+            ),
+            patch.object(
+                auth,
+                "blender_preferences_path",
+                return_value=self.root / "config" / "preferences.json",
+            ),
+            patch.object(auth, "_account", None),
+            patch.object(client, "bridge", return_value=self.bridge),
+            patch.object(browser.client, "bridge", return_value=self.bridge),
+            patch.object(settings, "_path", return_value=self.root / "prefs.json"),
+            patch.object(asset_collections, "fetch_listing", side_effect=fetch_listing),
+            patch.object(asset_collections, "fetch_cover", return_value=""),
+            patch.object(
+                browser._collection_pool,
+                "submit",
+                side_effect=lambda func, *args: func(*args),
+            ),
+        ]
+        for active in self.patches:
+            active.start()
+        client.set_api_key("")
+        self.widget = browser.Browser()
+        self.widget.resize(900, 600)
+        self.widget.show()
+        QTest.qWait(20)
+
+    def tearDown(self):
+        from bk_houdini import client
+
+        self.widget.close()
+        for active in reversed(self.patches):
+            active.stop()
+        client.set_api_key("")
+        self.directory.cleanup()
+
+    def _select_collections(self):
+        index = self.widget.asset_type.findData("collection")
+        self.widget.asset_type.setCurrentIndex(index)
+        QTest.qWait(20)
+
+    def test_module_urls_and_parsing(self):
+        from bk_houdini import asset_collections
+
+        with patch.dict("os.environ", {"BLENDKIT_SERVER": "https://example.test/"}):
+            url = asset_collections.list_url("bookmarked", " sofa ")
+            self.assertEqual(
+                asset_collections.page_url(
+                    "https://evil.test/api/v1/collections/?page=2"
+                ),
+                "https://example.test/api/v1/collections/?page=2",
+            )
+        parts = urlsplit(url)
+        self.assertEqual(parts.netloc, "example.test")
+        self.assertEqual(parse_qs(parts.query)["scope"], ["bookmarked"])
+        self.assertEqual(parse_qs(parts.query)["search"], ["sofa"])
+        results, total, next_url = asset_collections.parse_listing(
+            {"count": 1, "results": [{"uuid": "u1", "title": ""}, {"uuid": ""}]}
+        )
+        self.assertEqual([r["name"] for r in results], ["Untitled collection"])
+        self.assertEqual((total, next_url), (1, ""))
+        preview = {
+            "assets": [
+                {"assetType": "brush", "thumbnailUrl": "https://x/b.png"},
+                {"assetType": "hdr", "thumbnailUrl": "https://x/h.png"},
+            ]
+        }
+        self.assertEqual(
+            asset_collections.cover_url(preview, ("model", "hdr")), "https://x/h.png"
+        )
+
+    def test_tab_lists_collections_and_opens_one(self):
+        self.requests.clear()
+        self._select_collections()
+
+        self.assertEqual(self.requests, [])
+        self.assertIn("scope=all", self.listings[-1])
+        grid = self.widget.grid
+        self.assertEqual(
+            [grid.item(i).text() for i in range(grid.count())],
+            ["Sofas (3)", "Lamps (1)"],
+        )
+        self.assertIsNone(
+            grid.bookmark_badge_at(grid.visualItemRect(grid.item(0)).center())
+        )
+
+        QTest.mouseClick(
+            grid.viewport(),
+            Qt.LeftButton,
+            pos=grid.visualItemRect(grid.item(0)).center(),
+        )
+        QTest.qWait(20)
+        request_id, _query, asset_type, options, _cache_dir, _next_url = self.requests[
+            -1
+        ]
+        self.assertEqual(asset_type, "model,material,scene,hdr")
+        self.assertEqual(options["filters"]["collection"], "u1")
+        self.assertFalse(self.widget.collection_header.isHidden())
+        self.assertEqual(self.widget.collection_title.text(), "Sofas")
+
+        self.bridge.results.emit(request_id, {"results": [], "count": 0, "next": None})
+        QTest.qWait(20)
+        self.assertEqual(
+            self.widget.status.text(),
+            "This collection has no assets that can be used in Houdini.",
+        )
+
+    def test_back_and_other_tabs_close_the_collection(self):
+        self._select_collections()
+        self.widget._set_collection(COLLECTIONS[1])
+        self.listings.clear()
+        self.widget.collection_back.click()
+        QTest.qWait(20)
+        self.assertIsNone(self.widget.open_collection)
+        self.assertEqual(len(self.listings), 1)
+        self.assertTrue(self.widget.collection_header.isHidden())
+
+        self.widget._set_collection(COLLECTIONS[1])
+        self.widget.asset_type.setCurrentIndex(self.widget.asset_type.findData("model"))
+        QTest.qWait(20)
+        self.assertIsNone(self.widget.open_collection)
+        self.assertEqual(self.requests[-1][2], "model")
+        self.assertNotIn("collection", self.requests[-1][3]["filters"])
+
+    def test_collection_searches_share_one_thumbnail_cache(self):
+        from bk_houdini import client
+
+        self.assertEqual(client.search_cache_name("model"), "model")
+        self.assertEqual(client.search_cache_name("model,hdr"), "collection_assets")
+        url = client.build_search_url(
+            "https://example.test",
+            "",
+            "model,material,scene,hdr",
+            False,
+            options={"filters": {"collection": "u1"}},
+        )
+        self.assertIn("asset_type:model,material,scene,hdr", url)
+        self.assertIn("collection:u1", url)
+
+
 class BlenderParityTests(unittest.TestCase):
     def setUp(self):
         from bk_houdini import auth, client

@@ -2981,7 +2981,7 @@ class CollectionTests(unittest.TestCase):
         grid = self.widget.grid
         self.assertEqual(
             [grid.item(i).text() for i in range(grid.count())],
-            ["Sofas (3)", "Lamps (1)"],
+            ["Sofas", "Lamps"],
         )
         self.assertIsNone(
             grid.bookmark_badge_at(grid.visualItemRect(grid.item(0)).center())
@@ -3007,6 +3007,21 @@ class CollectionTests(unittest.TestCase):
             self.widget.status.text(),
             "This collection has no assets that can be used in Houdini.",
         )
+
+    def test_cover_gets_the_curled_corner_with_the_count(self):
+        from bk_houdini import browser
+
+        cover = Path(self.directory.name) / "cover.png"
+        image = QImage(100, 100, QImage.Format_RGB32)
+        image.fill(QColor("#ff0000"))
+        image.save(str(cover))
+        icon = browser.thumbnail_icon({**COLLECTIONS[0], "price": 5}, cover, 100)
+        painted = icon.pixmap(100, 100).toImage()
+        flap = QColor(painted.pixel(3, 3))
+        self.assertLess(abs(flap.red() - flap.green()), 40)
+        self.assertEqual(QColor(painted.pixel(80, 50)).name(), "#ff0000")
+        # The price pill sits at the bottom centre.
+        self.assertEqual(QColor(painted.pixel(50, 77)).name(), "#9620d1")
 
     def test_back_and_other_tabs_close_the_collection(self):
         self._select_collections()

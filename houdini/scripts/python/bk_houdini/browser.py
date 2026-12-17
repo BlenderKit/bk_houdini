@@ -10,8 +10,8 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import hou
-from qtpy.QtCore import QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
-from qtpy.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from qtpy.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from qtpy.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from qtpy.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -116,7 +116,69 @@ BADGE_SIZE = 20
 """Size of the badges drawn on thumbnails (price, lock, verification, bookmark)."""
 
 
+# Curled top-left page corner of collection tiles, as in the Blender add-on:
+# share of the tile it covers, and where the item count sits on the flap
+# (fractions of the corner image).
+COLLECTION_CORNER_SIZE = 0.46
+COLLECTION_CORNER_TEXT_CENTER = (0.2, 0.21)
+
+
+def paint_collection_corner(painter, size, count):
+    """Paint the curled corner with the collection's item count in the top left."""
+    corner = QPixmap(str(ICONS / "collection_corner.png"))
+    if corner.isNull():
+        return
+    side = int(size * COLLECTION_CORNER_SIZE)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+    painter.drawPixmap(0, 0, side, side, corner)
+    font = QFont(painter.font())
+    font.setBold(True)
+    font.setPixelSize(max(9, int(side * 0.2)))
+    painter.setFont(font)
+    painter.setPen(Qt.white)
+    box = side * 0.4
+    center_x = side * COLLECTION_CORNER_TEXT_CENTER[0]
+    center_y = side * COLLECTION_CORNER_TEXT_CENTER[1]
+    painter.drawText(
+        QRectF(center_x - box / 2, center_y - box / 2, box, box),
+        Qt.AlignCenter,
+        str(count),
+    )
+
+
+def collection_icon(collection, path, size):
+    """A collection tile: its cover with the curled corner, and price at the bottom."""
+    pixmap = QPixmap(str(path))
+    loaded = not pixmap.isNull()
+    if not loaded:
+        pixmap = QPixmap(str(ICONS / "thumbnail_notready.jpg"))
+    pixmap = pixmap.scaled(
+        size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+    )
+    pixmap = pixmap.copy(
+        (pixmap.width() - size) // 2, (pixmap.height() - size) // 2, size, size
+    )
+    if not loaded:
+        return QIcon(pixmap)  # as in Blender, the corner shows once the cover is in
+    painter = QPainter(pixmap)
+    paint_collection_corner(painter, size, int(collection.get("itemCount") or 0))
+    price = asset_collections.price_label(collection)
+    if price:
+        font = QFont(painter.font())
+        font.setPixelSize(12)
+        painter.setFont(font)
+        width = painter.fontMetrics().horizontalAdvance(price) + 12
+        left = (size - width) // 2
+        painter.fillRect(left, size - 24, width, 20, QColor("#9620d1"))
+        painter.drawText(QRectF(left, size - 24, width, 20), Qt.AlignCenter, price)
+    painter.end()
+    return QIcon(pixmap)
+
+
 def thumbnail_icon(asset, path, size):
+    if asset.get("assetType") == asset_collections.ASSET_TYPE:
+        return collection_icon(asset, path, size)
     pixmap = QPixmap(str(path))
     if pixmap.isNull():
         pixmap = QPixmap(str(ICONS / "thumbnail_notready.jpg"))
@@ -1433,13 +1495,13 @@ class Browser(QWidget):
         collections, count, next_url = result
         api_key = client.api_key()
         for collection in collections:
-            name = f"{collection['name']} ({collection['itemCount']})"
+            name = collection["name"]
             item = QListWidgetItem(name)
             item.setData(Qt.UserRole, collection)
             item.setToolTip(
                 asset_collections.tooltip(collection) + "\n\nClick to open."
             )
-            item.setIcon(thumbnail_icon({}, "", self.prefs.thumbnail_size))
+            item.setIcon(thumbnail_icon(collection, "", self.prefs.thumbnail_size))
             self.grid.addItem(item)
             self.items[collection["id"]] = item
             _collection_pool.submit(self._fetch_cover, collection["id"], api_key)
@@ -1473,13 +1535,7 @@ class Browser(QWidget):
         if item is not None and is_collection(item):
             collection = item.data(Qt.UserRole)
             item.setData(Qt.UserRole, {**collection, "cover": path})
-            item.setIcon(
-                thumbnail_icon(
-                    {"price": asset_collections.price_label(collection)},
-                    path,
-                    self.prefs.thumbnail_size,
-                )
-            )
+            item.setIcon(thumbnail_icon(collection, path, self.prefs.thumbnail_size))
 
     def _item_clicked(self, item):
         if is_collection(item):

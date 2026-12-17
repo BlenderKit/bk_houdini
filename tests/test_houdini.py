@@ -2737,12 +2737,20 @@ class PlacementTests(unittest.TestCase):
                     stage.GetPrimAtPath(target_root + "/Second")
                 ).ComputeBoundMaterial()
                 self.assertFalse(other)
-                merge = node.input(0).input(0)
+                # The material joins the asset's own branch, before the merge.
+                self.assertEqual(node.input(0).input(0), original)
+                merge = parent.displayNode()
+                self.assertEqual(merge.userData("blendkit.role"), "asset_merge")
+                self.assertEqual(merge.inputs(), (node,))
+                material, _ = UsdShade.MaterialBindingAPI(
+                    merge.stage().GetPrimAtPath(target_root + "/First")
+                ).ComputeBoundMaterial()
+                self.assertTrue(material)
                 previous_inputs = merge.inputs()
                 another = place_usd(target_path, parent, position=(3, 0, 0))
-                self.assertEqual(parent.displayNode(), node)
+                self.assertEqual(parent.displayNode(), merge)
                 self.assertEqual(merge.inputs(), previous_inputs + (another,))
-                updated = node.stage()
+                updated = merge.stage()
                 self.assertTrue(
                     updated.GetPrimAtPath(
                         another.input(0).parm("primpath1").eval() + "/First"
@@ -2752,10 +2760,46 @@ class PlacementTests(unittest.TestCase):
                     updated.GetPrimAtPath(target_root + "/First")
                 ).ComputeBoundMaterial()
                 self.assertEqual(material_after.GetPath(), material.GetPath())
+                # A placed model: the material goes after its transform.
+                placed_root = another.input(0).parm("primpath1").eval()
+                second = place_usd(
+                    material_path, parent, material_target=placed_root + "/Second"
+                )
+                self.assertEqual(second.input(0).input(0), another)
+                self.assertEqual(merge.input(1), second)
+                previous_inputs = merge.inputs()
+                self.assertTrue(
+                    UsdShade.MaterialBindingAPI(
+                        merge.stage().GetPrimAtPath(placed_root + "/Second")
+                    ).ComputeBoundMaterial()[0]
+                )
                 count = len(parent.children())
                 with self.assertRaisesRegex(ValueError, "no longer exists"):
                     place_usd(material_path, parent, material_target="/Missing")
                 self.assertEqual(len(parent.children()), count)
+                self.assertEqual(parent.displayNode(), merge)
+                self.assertEqual(merge.inputs(), previous_inputs)
+            finally:
+                parent.destroy()
+
+    @needs_houdini
+    def test_material_on_own_geometry_is_assigned_after_the_display_node(self):
+        from bk_houdini.import_usd import place_usd
+
+        with tempfile.TemporaryDirectory() as directory:
+            material_path = str(Path(directory) / "material.usda")
+            source = Usd.Stage.CreateNew(material_path)
+            root = UsdGeom.Xform.Define(source, "/Asset").GetPrim()
+            UsdShade.Material.Define(source, "/Asset/Looks/Surface")
+            source.SetDefaultPrim(root)
+            source.GetRootLayer().Save()
+            parent = hou.node("/stage").createNode("subnet", "own_geometry_test")
+            try:
+                cube = parent.createNode("cube")
+                cube.setDisplayFlag(True)
+                prim = cube.stage().GetPseudoRoot().GetChildren()[0].GetPath()
+                node = place_usd(material_path, parent, material_target=str(prim))
+                self.assertEqual(node.input(0).input(0), cube)
                 self.assertEqual(parent.displayNode(), node)
             finally:
                 parent.destroy()

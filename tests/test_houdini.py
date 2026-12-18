@@ -1914,7 +1914,9 @@ class BrowserTests(unittest.TestCase):
         self.app.processEvents()
         point = grid.visualItemRect(item).center()
         drags = []
+        clicks = []
         grid.drag_requested.connect(drags.append)
+        grid.asset_clicked.connect(clicks.append)
 
         def move(delta):
             target = point + QPoint(delta, 0)
@@ -1938,9 +1940,53 @@ class BrowserTests(unittest.TestCase):
             QTest.mouseRelease(grid.viewport(), Qt.LeftButton, pos=point)
             self.assertIsNone(grid.press_item)
             self.assertIsNone(grid.press_position)
+            self.assertEqual(clicks, [], "a drag released over the item is no click")
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=point)
+            self.assertEqual(clicks, [item])
+            for kind in (QEvent.MouseButtonDblClick, QEvent.MouseButtonRelease):
+                held = (
+                    Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+                )
+                QApplication.sendEvent(
+                    grid.viewport(),
+                    QMouseEvent(
+                        kind,
+                        QPointF(point),
+                        QPointF(grid.viewport().mapToGlobal(point)),
+                        Qt.LeftButton,
+                        held,
+                        Qt.NoModifier,
+                    ),
+                )
+            self.assertEqual(clicks, [item], "a double-click places only once")
         finally:
             grid.close()
             grid.deleteLater()
+
+    def test_click_places_model_at_the_world_origin(self):
+        from bk_houdini import placement
+
+        parent = Mock()
+        parent.childTypeCategory.return_value = hou.lopNodeTypeCategory()
+        asset = {"assetType": "model", "name": "Car"}
+        messages = []
+        with (
+            patch.object(hou, "qt", Mock(mainWindow=lambda: None), create=True),
+            patch.object(placement, "AssetDownload") as download,
+            patch.object(placement, "resolve_blender_executable", return_value="b"),
+            patch.object(placement.settings, "load"),
+            patch.object(placement, "origin_network", return_value=parent),
+            patch.object(placement, "place_usd") as place,
+        ):
+            job = placement.place_at_origin(asset, status=messages.append)
+            download.return_value.start.assert_called_once()
+            job._finished("car.usda")
+        place.assert_called_once_with(
+            "car.usda", parent, (0, 0, 0), (0, 1, 0), 0.0, asset=asset
+        )
+        self.assertIn("added at the origin", messages[-1])
+        with self.assertRaisesRegex(ValueError, "models and scenes"):
+            placement.place_at_origin({"assetType": "material"})
 
     def test_browser_fills_viewport_and_loads_on_scroll(self):
         from bk_houdini import browser, settings

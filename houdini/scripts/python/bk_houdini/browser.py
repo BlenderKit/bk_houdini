@@ -634,6 +634,7 @@ _collection_pool = ThreadPoolExecutor(
 class AssetGrid(QListWidget):
     drag_requested = Signal(object)
     bookmark_clicked = Signal(object)
+    asset_clicked = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -704,9 +705,21 @@ class AssetGrid(QListWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        # press_item is cleared once a drag starts, so this is a plain click.
+        clicked = (
+            self.press_item
+            if event.button() == Qt.LeftButton
+            and self.press_item is not None
+            and self.itemAt(event.pos()) is self.press_item
+            else None
+        )
+        if clicked is not None and is_collection(clicked):
+            clicked = None  # collections open through itemClicked
         self.press_position = None
         self.press_item = None
         super().mouseReleaseEvent(event)
+        if clicked is not None:
+            self.asset_clicked.emit(clicked)
 
 
 # Same look as the Maya panel, so the DCC add-ons feel like one product.
@@ -1165,7 +1178,7 @@ class Browser(QWidget):
         self.grid.drag_requested.connect(self._drag_asset)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_details)
-        self.grid.itemDoubleClicked.connect(self._open_asset)
+        self.grid.asset_clicked.connect(self._spawn_asset)
         self.grid.itemClicked.connect(self._item_clicked)
         self.load_timer = QTimer(self)
         self.load_timer.setSingleShot(True)
@@ -1603,7 +1616,7 @@ class Browser(QWidget):
             )
         else:
             self.status.setText(
-                f"{result.get('count', self.grid.count())} results. Drag to place; right-click for details."
+                f"{result.get('count', self.grid.count())} results. Click to add at the origin, drag to place; right-click for details."
             )
         self._schedule_load_more()
 
@@ -1689,6 +1702,26 @@ class Browser(QWidget):
             )
             if choice == 0:
                 settings.open_settings()
+        except (OSError, ValueError, RuntimeError, hou.Error) as exc:
+            self.status.setText(f"Blendkit placement failed: {exc}")
+            hou.ui.displayMessage(str(exc), severity=hou.severityType.Error)
+
+    def _spawn_asset(self, item):
+        """A plain click places the asset at the world origin, as in Blender."""
+        from . import placement
+        from .download import BlenderConfigurationError
+
+        asset = item.data(Qt.UserRole)
+        if asset.get("assetType") == "hdr":
+            self._place_asset(item, context=None)
+            return
+        if asset.get("assetType") == "material":
+            self.status.setText("Drag the material onto a model to assign it.")
+            return
+        try:
+            placement.place_at_origin(asset, status=self.status.setText)
+        except BlenderConfigurationError:
+            self._place_asset(item)  # shows the Blender setup prompt
         except (OSError, ValueError, RuntimeError, hou.Error) as exc:
             self.status.setText(f"Blendkit placement failed: {exc}")
             hou.ui.displayMessage(str(exc), severity=hou.severityType.Error)

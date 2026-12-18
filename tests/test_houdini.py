@@ -447,6 +447,127 @@ class ImportUsdTests(unittest.TestCase):
             )
 
 
+class MtlxCleanupTests(unittest.TestCase):
+    MTLX = """<?xml version="1.0"?>
+<materialx version="1.39">
+  <nodegraph name="Body">
+    <normalmap name="flat" type="vector3">
+      <input name="scale" type="float" value="0.015" />
+      <input name="in" type="vector3" value="0.5,0.5,1" />
+    </normalmap>
+    <output name="normal" type="vector3" nodename="flat" />
+  </nodegraph>
+  <nodegraph name="Tire">
+    <image name="tex" type="vector3" />
+    <normalmap name="textured" type="vector3">
+      <input name="in" type="vector3" nodename="tex" />
+    </normalmap>
+    <output name="normal" type="vector3" nodename="textured" />
+  </nodegraph>
+  <standard_surface name="body_surface" type="surfaceshader">
+    <input name="base_color" type="color3" value="1,1,1" />
+    <input name="normal" type="vector3" nodegraph="Body" output="normal" />
+  </standard_surface>
+  <standard_surface name="tire_surface" type="surfaceshader">
+    <input name="normal" type="vector3" nodegraph="Tire" output="normal" />
+  </standard_surface>
+</materialx>
+"""
+
+    def test_flat_normal_map_is_removed_and_textured_one_kept(self):
+        import xml.etree.ElementTree as ET
+
+        from bk_houdini.mtlx_cleanup import clean_asset_materials
+
+        with tempfile.TemporaryDirectory() as directory:
+            materials = Path(directory, "materials")
+            materials.mkdir()
+            mtlx = materials / "car.mtlx"
+            mtlx.write_text(self.MTLX, encoding="utf-8")
+            usd = Path(directory, "car.usda")
+
+            self.assertEqual(clean_asset_materials(usd), [mtlx])
+            root = ET.parse(mtlx).getroot()
+            self.assertIsNone(root.find("nodegraph[@name='Body']"))
+            body = root.find("standard_surface[@name='body_surface']")
+            self.assertEqual(
+                [i.get("name") for i in body.findall("input")], ["base_color"]
+            )
+            self.assertIsNotNone(root.find("nodegraph[@name='Tire']/normalmap"))
+            tire = root.find("standard_surface[@name='tire_surface']")
+            self.assertEqual(tire.find("input").get("nodegraph"), "Tire")
+
+            self.assertEqual(clean_asset_materials(usd), [])
+
+
+class VertexNormalsTests(unittest.TestCase):
+    def _cube(self, directory):
+        import numpy as np
+
+        geometry = Path(directory, "cube.usd")
+        stage = Usd.Stage.CreateNew(str(geometry))
+        mesh = UsdGeom.Mesh.Define(stage, "/root/cube")
+        points = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        faces = [
+            (0, 1, 3, 2),
+            (4, 6, 7, 5),
+            (0, 4, 5, 1),
+            (2, 3, 7, 6),
+            (0, 2, 6, 4),
+            (1, 5, 7, 3),
+        ]
+        mesh.CreatePointsAttr(points)
+        mesh.CreateFaceVertexCountsAttr([4] * 6)
+        mesh.CreateFaceVertexIndicesAttr([i for face in faces for i in face])
+        flat = []
+        for face in faces:
+            p = np.array([points[i] for i in face], dtype=float)
+            n = np.cross(p[1] - p[0], p[2] - p[0])
+            flat += [tuple(n / np.linalg.norm(n))] * 4
+        mesh.CreateNormalsAttr(flat)
+        mesh.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+        mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "weight", Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex
+        ).Set([float(i) for i in range(8)])
+        UsdGeom.Subset.CreateGeomSubset(
+            mesh, "top", UsdGeom.Tokens.face, [1], "materialBind"
+        )
+        stage.GetRootLayer().Save()
+        wrapper = Path(directory, "cube.usda")
+        layer = Sdf.Layer.CreateNew(str(wrapper))
+        layer.subLayerPaths.append("./cube.usd")
+        layer.Save()
+        return wrapper, flat, points, faces
+
+    def test_face_varying_normals_become_vertex_normals(self):
+        from bk_houdini.usd_normals import add_vertex_normals
+
+        with tempfile.TemporaryDirectory() as directory:
+            wrapper, flat, points, faces = self._cube(directory)
+
+            layer = add_vertex_normals(wrapper)
+
+            self.assertEqual(layer.name, "cube.vertex_normals.usdc")
+            self.assertIsNone(add_vertex_normals(wrapper))
+            stage = Usd.Stage.Open(str(wrapper))
+            mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/root/cube"))
+            self.assertEqual(mesh.GetNormalsInterpolation(), UsdGeom.Tokens.vertex)
+            new_points = mesh.GetPointsAttr().Get()
+            indices = mesh.GetFaceVertexIndicesAttr().Get()
+            normals = mesh.GetNormalsAttr().Get()
+            self.assertEqual(len(new_points), 24)
+            old_indices = [i for face in faces for i in face]
+            weights = UsdGeom.PrimvarsAPI(mesh).GetPrimvar("weight").Get()
+            for corner, index in enumerate(indices):
+                self.assertEqual(tuple(new_points[index]), points[old_indices[corner]])
+                self.assertEqual(weights[index], float(old_indices[corner]))
+                for a, b in zip(normals[index], flat[corner]):
+                    self.assertAlmostEqual(a, b, places=5)
+            self.assertTrue(stage.GetPrimAtPath("/root/cube/top").IsValid())
+            Sdf.Layer.Find(str(wrapper)).Reload()
+
+
 class ObjMaterialTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

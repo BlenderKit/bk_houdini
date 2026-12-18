@@ -8,6 +8,9 @@ from pathlib import Path
 import hou
 from pxr import Sdf, Tf, Usd, UsdGeom, UsdShade
 
+from .mtlx_cleanup import clean_asset_materials
+from .usd_normals import add_vertex_normals
+
 
 def _asset_metadata(path, asset):
     from .download import RESOLUTION_BY_PATH
@@ -46,6 +49,8 @@ def _reference_usd(path, parent=None, source_prim="", *, asset=None, input_node=
         raise FileNotFoundError(f"USD file not found: {usd_path}")
     if usd_path.suffix.lower() not in {".usd", ".usda", ".usdc"}:
         raise ValueError(f"Not a USD file: {usd_path}")
+    clean_asset_materials(usd_path)
+    add_vertex_normals(usd_path)
     try:
         layer = Sdf.Layer.FindOrOpen(str(usd_path))
     except Tf.ErrorException as exc:
@@ -248,6 +253,8 @@ def place_obj_usd(
         raise FileNotFoundError(f"USD file not found: {usd_path}")
     if usd_path.suffix.lower() not in {".usd", ".usda", ".usdc"}:
         raise ValueError(f"Not a USD file: {usd_path}")
+    clean_asset_materials(usd_path)
+    add_vertex_normals(usd_path)
     try:
         source = Usd.Stage.Open(str(usd_path))
     except Tf.ErrorException as exc:

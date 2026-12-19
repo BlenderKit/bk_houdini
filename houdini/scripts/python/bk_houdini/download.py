@@ -33,12 +33,13 @@ BLENDER_SETTINGS_HELP = (
 LOG = logging.getLogger(__name__)
 
 
-EXPORT_FORMAT_VERSION = 2
+EXPORT_FORMAT_VERSION = 5
 """Oldest bk_client ``export_usd`` layout accepted from the cache.
 
 The recipe writes ``<stem>.export.json`` next to each export. A cached export
 with no stamp or an older one predates fixes such as keeping every material
-of a rigged mesh, so it is deleted and exported again.
+of a rigged mesh or the right textures in the UsdPreviewSurface materials that
+large meshes show in the viewport, so it is deleted and exported again.
 """
 
 

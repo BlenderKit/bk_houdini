@@ -10,6 +10,7 @@ from pxr import Sdf, Tf, Usd, UsdGeom, UsdShade
 
 from .mtlx_cleanup import clean_asset_materials
 from .usd_normals import add_vertex_normals
+from .usd_viewport import add_viewport_materials, is_too_large, viewport_material
 
 
 def _asset_metadata(path, asset):
@@ -51,6 +52,7 @@ def _reference_usd(path, parent=None, source_prim="", *, asset=None, input_node=
         raise ValueError(f"Not a USD file: {usd_path}")
     clean_asset_materials(usd_path)
     add_vertex_normals(usd_path)
+    add_viewport_materials(usd_path)
     try:
         layer = Sdf.Layer.FindOrOpen(str(usd_path))
     except Tf.ErrorException as exc:
@@ -314,6 +316,23 @@ def place_obj_usd(
         raise
 
 
+def _assign_viewport_material(reference, assign, path, source_prim):
+    """Also assign the copy of the material that the viewport shows on large meshes."""
+    copy = viewport_material(path, source_prim)
+    root = assign.parm("matspecpath1").eval()
+    if copy:
+        root += "_viewport"
+        reference.parm("num_files").set(2)
+        reference.parm("primpath2").set(root)
+        reference.parm("filepath2").set(reference.parm("filepath1").eval())
+        reference.parm("filerefprim2").set("")
+        reference.parm("filerefprimpath2").set(copy)
+    assign.parm("nummaterials").set(2)
+    assign.parm("primpattern2").set(assign.parm("primpattern1").eval())
+    assign.parm("matspecpath2").set(root)
+    assign.parm("bindpurpose2").set("preview")
+
+
 def place_usd(
     path,
     parent,
@@ -369,6 +388,8 @@ def place_usd(
             result.setInput(0, node)
             result.parm("primpattern1").set(material_target)
             result.parm("matspecpath1").set(root)
+            if is_too_large(target_stage.GetPrimAtPath(material_target)):
+                _assign_viewport_material(node, result, path, source_prim)
         else:
             transform = _usd_basis_transform(
                 source,

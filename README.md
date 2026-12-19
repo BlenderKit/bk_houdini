@@ -221,6 +221,12 @@ several materials keeps each one on its own faces (one USD `GeomSubset` per
 material). Cached conversions made by an older exporter (no or an older
 `<stem>.export.json` stamp) are converted again instead of reused.
 
+The Houdini 22 viewport does not draw a mesh with more than 65,536 points when it
+has a MaterialX material. Such meshes get an extra `<material>_viewport` material
+bound for the `preview` purpose, with only the UsdPreviewSurface; Karma still uses
+the MaterialX one. Procedural materials look plain grey there. To change the
+material of such a mesh by hand, assign it for the `preview` purpose too.
+
 Imported nodes and their `/Blendkit` USD roots use the asset's name (sanitized
 for Houdini/USD, with unique suffixes on repeated imports). Placement and
 material-assignment nodes carry the same asset name plus their role. Each

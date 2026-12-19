@@ -6,6 +6,7 @@ skipped; the rest run against real USD (``usd-core``) and PySide6.
 """
 
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -445,6 +446,285 @@ class ImportUsdTests(unittest.TestCase):
             solaris_import.assert_called_once_with(
                 "asset.usda", parent=hou.node("/stage")
             )
+
+
+class MtlxCleanupTests(unittest.TestCase):
+    MTLX = """<?xml version="1.0"?>
+<materialx version="1.39">
+  <nodegraph name="Body">
+    <normalmap name="flat" type="vector3">
+      <input name="scale" type="float" value="0.015" />
+      <input name="in" type="vector3" value="0.5,0.5,1" />
+    </normalmap>
+    <output name="normal" type="vector3" nodename="flat" />
+  </nodegraph>
+  <nodegraph name="Tire">
+    <image name="tex" type="vector3" />
+    <normalmap name="textured" type="vector3">
+      <input name="in" type="vector3" nodename="tex" />
+    </normalmap>
+    <output name="normal" type="vector3" nodename="textured" />
+  </nodegraph>
+  <standard_surface name="body_surface" type="surfaceshader">
+    <input name="base_color" type="color3" value="1,1,1" />
+    <input name="normal" type="vector3" nodegraph="Body" output="normal" />
+  </standard_surface>
+  <standard_surface name="tire_surface" type="surfaceshader">
+    <input name="normal" type="vector3" nodegraph="Tire" output="normal" />
+  </standard_surface>
+</materialx>
+"""
+
+    def test_flat_normal_map_is_removed_and_textured_one_kept(self):
+        import xml.etree.ElementTree as ET
+
+        from bk_houdini.mtlx_cleanup import clean_asset_materials
+
+        with tempfile.TemporaryDirectory() as directory:
+            materials = Path(directory, "materials")
+            materials.mkdir()
+            mtlx = materials / "car.mtlx"
+            mtlx.write_text(self.MTLX, encoding="utf-8")
+            usd = Path(directory, "car.usda")
+
+            self.assertEqual(clean_asset_materials(usd), [mtlx])
+            root = ET.parse(mtlx).getroot()
+            self.assertIsNone(root.find("nodegraph[@name='Body']"))
+            body = root.find("standard_surface[@name='body_surface']")
+            self.assertEqual(
+                [i.get("name") for i in body.findall("input")], ["base_color"]
+            )
+            self.assertIsNotNone(root.find("nodegraph[@name='Tire']/normalmap"))
+            tire = root.find("standard_surface[@name='tire_surface']")
+            self.assertEqual(tire.find("input").get("nodegraph"), "Tire")
+
+            self.assertEqual(clean_asset_materials(usd), [])
+
+
+class VertexNormalsTests(unittest.TestCase):
+    def _cube(self, directory):
+        import numpy as np
+
+        geometry = Path(directory, "cube.usd")
+        stage = Usd.Stage.CreateNew(str(geometry))
+        mesh = UsdGeom.Mesh.Define(stage, "/root/cube")
+        points = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        faces = [
+            (0, 1, 3, 2),
+            (4, 6, 7, 5),
+            (0, 4, 5, 1),
+            (2, 3, 7, 6),
+            (0, 2, 6, 4),
+            (1, 5, 7, 3),
+        ]
+        mesh.CreatePointsAttr(points)
+        mesh.CreateFaceVertexCountsAttr([4] * 6)
+        mesh.CreateFaceVertexIndicesAttr([i for face in faces for i in face])
+        flat = []
+        for face in faces:
+            p = np.array([points[i] for i in face], dtype=float)
+            n = np.cross(p[1] - p[0], p[2] - p[0])
+            flat += [tuple(n / np.linalg.norm(n))] * 4
+        mesh.CreateNormalsAttr(flat)
+        mesh.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+        mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "weight", Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex
+        ).Set([float(i) for i in range(8)])
+        UsdGeom.Subset.CreateGeomSubset(
+            mesh, "top", UsdGeom.Tokens.face, [1], "materialBind"
+        )
+        stage.GetRootLayer().Save()
+        wrapper = Path(directory, "cube.usda")
+        layer = Sdf.Layer.CreateNew(str(wrapper))
+        layer.subLayerPaths.append("./cube.usd")
+        layer.Save()
+        return wrapper, flat, points, faces
+
+    def test_face_varying_normals_become_vertex_normals(self):
+        from bk_houdini.usd_normals import add_vertex_normals
+
+        with tempfile.TemporaryDirectory() as directory:
+            wrapper, flat, points, faces = self._cube(directory)
+
+            layer = add_vertex_normals(wrapper)
+
+            self.assertEqual(layer.name, "cube.vertex_normals.usdc")
+            self.assertIsNone(add_vertex_normals(wrapper))
+            stage = Usd.Stage.Open(str(wrapper))
+            mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/root/cube"))
+            self.assertEqual(mesh.GetNormalsInterpolation(), UsdGeom.Tokens.vertex)
+            new_points = mesh.GetPointsAttr().Get()
+            indices = mesh.GetFaceVertexIndicesAttr().Get()
+            normals = mesh.GetNormalsAttr().Get()
+            self.assertEqual(len(new_points), 24)
+            old_indices = [i for face in faces for i in face]
+            weights = UsdGeom.PrimvarsAPI(mesh).GetPrimvar("weight").Get()
+            for corner, index in enumerate(indices):
+                self.assertEqual(tuple(new_points[index]), points[old_indices[corner]])
+                self.assertEqual(weights[index], float(old_indices[corner]))
+                for a, b in zip(normals[index], flat[corner]):
+                    self.assertAlmostEqual(a, b, places=5)
+            self.assertTrue(stage.GetPrimAtPath("/root/cube/top").IsValid())
+            Sdf.Layer.Find(str(wrapper)).Reload()
+
+
+class ClientShutdownTests(unittest.TestCase):
+    def test_client_is_told_when_houdini_exits_without_about_to_quit(self):
+        from bk_houdini import client
+
+        with patch.object(client.atexit, "register") as register:
+            bridge = client.ClientBridge(QApplication.instance())
+        bridge.worker.port = 1234
+        with patch.object(client, "_request") as request:
+            register.call_args.args[0]()
+        self.assertTrue(bridge.thread.isFinished())
+        self.assertEqual(request.call_args.args[2], "/addons/unsubscribe")
+        self.assertEqual(request.call_args.args[3]["app_id"], client.os.getpid())
+
+
+class ViewportMaterialTests(unittest.TestCase):
+    """Meshes above the viewport's limit show a UsdPreviewSurface there."""
+
+    def setUp(self):
+        from bk_houdini import usd_viewport
+
+        self.viewport = usd_viewport
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        limit = patch.object(usd_viewport, "MAX_VALUES", 20)
+        limit.start()
+        self.addCleanup(limit.stop)
+
+    def _material(self, stage, path, preview=True):
+        material = UsdShade.Material.Define(stage, path)
+        shaders = {"mtlx": "ND_standard_surface_surfaceshader"}
+        if preview:
+            shaders[""] = "UsdPreviewSurface"
+        for context, shader_id in shaders.items():
+            shader = UsdShade.Shader.Define(stage, f"{path}/{context or 'preview'}")
+            shader.CreateIdAttr(shader_id)
+            material.CreateSurfaceOutput(context).ConnectToSource(
+                shader.ConnectableAPI(), "surface"
+            )
+        return material
+
+    def _mesh(self, stage, path, points, interpolation="vertex"):
+        mesh = UsdGeom.Mesh.Define(stage, path)
+        mesh.CreatePointsAttr([(i, i % 2, 0) for i in range(points)])
+        indices = [i + corner for i in range(points - 2) for corner in range(3)]
+        mesh.CreateFaceVertexCountsAttr([3] * (points - 2))
+        mesh.CreateFaceVertexIndicesAttr(indices)
+        count = points if interpolation == "vertex" else len(indices)
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "st", Sdf.ValueTypeNames.TexCoord2fArray, interpolation
+        ).Set([(0, 0)] * count)
+        return mesh
+
+    def _export(self, fill):
+        """Save a stage the way exports are laid out: geometry plus a wrapper."""
+        stage = Usd.Stage.CreateNew(str(self.directory / "a.usd"))
+        stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/root").GetPrim())
+        fill(stage)
+        stage.GetRootLayer().Save()
+        wrapper = self.directory / "a.usda"
+        layer = Sdf.Layer.CreateNew(str(wrapper))
+        layer.subLayerPaths.append("./a.usd")
+        layer.defaultPrim = "root"
+        layer.Save()
+        return wrapper
+
+    def _bound(self, prim):
+        return [
+            UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial(purpose)[0]
+            for purpose in ("preview", "full")
+        ]
+
+    def test_only_large_meshes_need_a_viewport_material(self):
+        stage = Usd.Stage.CreateInMemory()
+        for points, interpolation, expected in (
+            (20, "vertex", False),
+            (21, "vertex", True),
+            (8, "faceVarying", False),  # 18 corners
+            (9, "faceVarying", True),  # 21 corners
+        ):
+            with self.subTest(points=points, interpolation=interpolation):
+                mesh = self._mesh(stage, f"/m{points}", points, interpolation)
+                self.assertEqual(self.viewport.is_too_large(mesh.GetPrim()), expected)
+        self.assertFalse(self.viewport.is_too_large(stage.GetPseudoRoot()))
+
+    def test_large_meshes_are_shown_without_materialx(self):
+        def fill(stage):
+            material = self._material(stage, "/root/mat")
+            part = self._material(stage, "/root/part")
+            no_preview = self._material(stage, "/root/only_mtlx", preview=False)
+            for name, points in (("small", 5), ("large", 30), ("other", 30)):
+                mesh = self._mesh(stage, "/root/" + name, points)
+                binding = UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim())
+                binding.Bind(no_preview if name == "other" else material)
+                if name == "large":
+                    subset = binding.CreateMaterialBindSubset("top", [0, 1])
+                    UsdShade.MaterialBindingAPI.Apply(subset.GetPrim()).Bind(part)
+
+        wrapper = self._export(fill)
+        layer = self.viewport.add_viewport_materials(wrapper)
+        self.assertEqual(layer.name, "a.viewport_materials.usda")
+        self.assertIsNone(self.viewport.add_viewport_materials(wrapper))
+
+        stage = Usd.Stage.CreateInMemory()
+        stage.DefinePrim("/Blendkit/a").GetReferences().AddReference(str(wrapper))
+        root = "/Blendkit/a/"
+        for path, full in (("large", "mat"), ("large/top", "part")):
+            shown, rendered = self._bound(stage.GetPrimAtPath(root + path))
+            self.assertEqual(str(rendered.GetPath()), root + full)
+            self.assertTrue(rendered.GetSurfaceOutput("mtlx").HasConnectedSource())
+            self.assertEqual(str(shown.GetPath()), f"{root}{full}_viewport")
+            self.assertFalse(shown.GetSurfaceOutput("mtlx").HasConnectedSource())
+            source = shown.ComputeSurfaceSource()[0]
+            self.assertEqual(source.GetIdAttr().Get(), "UsdPreviewSurface")
+        for path in ("small", "other"):
+            shown, rendered = self._bound(stage.GetPrimAtPath(root + path))
+            self.assertEqual(shown.GetPath(), rendered.GetPath())
+        mesh = UsdGeom.Mesh(stage.GetPrimAtPath(root + "large"))
+        self.assertEqual(len(mesh.GetPointsAttr().Get()), 30)
+
+    def test_exports_without_large_meshes_are_left_alone(self):
+        wrapper = self._export(lambda stage: self._mesh(stage, "/root/m", 5))
+        before = wrapper.read_bytes()
+        self.assertIsNone(self.viewport.add_viewport_materials(wrapper))
+        self.assertEqual(wrapper.read_bytes(), before)
+
+    def test_material_assigned_to_a_large_mesh_is_shown(self):
+        from bk_houdini.import_usd import place_usd
+
+        scene = self.directory / "scene.usda"
+        stage = Usd.Stage.CreateNew(str(scene))
+        for name, points in (("small", 5), ("large", 30)):
+            self._mesh(stage, "/" + name, points)
+        stage.GetRootLayer().Save()
+        wrapper = self._export(lambda stage: self._material(stage, "/root/mat"))
+        lop = hou.node("/stage").createNode("lopnet")
+        self.addCleanup(lop.destroy)
+        for name in ("small", "large"):
+            with self.subTest(name=name):
+                source = lop.createNode("sublayer")
+                source.parm("filepath1").set(str(scene))
+                source.setDisplayFlag(True)
+                result = place_usd(wrapper, lop, material_target="/" + name)
+                shown, full = self._bound(result.stage().GetPrimAtPath("/" + name))
+                self.assertTrue(full.GetSurfaceOutput("mtlx").HasConnectedSource())
+                self.assertEqual(
+                    shown.GetSurfaceOutput("mtlx").HasConnectedSource(),
+                    name == "small",
+                )
+                self.assertEqual(
+                    shown.GetSurfaceOutput()
+                    .GetConnectedSources()[0][0]
+                    .source.GetPrim()
+                    .GetName(),
+                    "preview",
+                )
 
 
 class ObjMaterialTests(unittest.TestCase):
@@ -1268,15 +1548,18 @@ class BrowserTests(unittest.TestCase):
                 self.assertEqual(dialog.windowModality(), Qt.NonModal)
                 self.assertEqual(dialog.fields["Name"].text(), asset["name"])
                 self.assertEqual(dialog.fields["Name"].textFormat(), Qt.PlainText)
-                self.assertEqual(dialog.fields["Author"].text(), "Artist")
-                self.assertEqual(dialog.fields["Price"].text(), "$12.00")
-                self.assertEqual(dialog.fields["License"].text(), "Royalty Free")
-                self.assertEqual(dialog.fields["Downloads"].text(), "0")
-                self.assertIn("8.5/10 (12)", dialog.fields["Rating"].text())
+                self.assertEqual(dialog.author.text(), "by Artist")
+                facts = dialog.fields["Facts"].text()
+                self.assertIn("$12.00", facts)
+                self.assertIn("Royalty Free", facts)
+                self.assertNotIn("downloads", facts)
+                rating = dialog.fields["Rating"].text()
+                self.assertIn("8.5 / 10", rating)
+                self.assertIn("(12 ratings)", rating)
                 self.assertEqual(
                     dialog.fields["Description"].text(), asset["description"]
                 )
-                self.assertEqual(dialog.fields["Tags"].text(), "wood, furniture")
+                self.assertEqual(dialog.fields["Tags"].text(), "Tags: wood, furniture")
                 image_path = Path(directory) / "late.png"
                 image = QImage(32, 32, QImage.Format_RGB32)
                 image.fill(QColor("green"))
@@ -1298,11 +1581,11 @@ class BrowserTests(unittest.TestCase):
                     }
                     buttons["View on Blendkit.com"].click()
                     self.assertEqual(view.call_args.args[0].data(Qt.UserRole), asset)
-                    buttons["Actions..."].click()
+                    buttons["Actions  \u25be"].click()
                     self.assertEqual(
                         actions.call_args.kwargs["item"].data(Qt.UserRole), asset
                     )
-                    buttons["More by this author"].click()
+                    buttons["by Artist"].click()
                     author.assert_called_once_with(42)
                     self.assertFalse(dialog.isVisible())
 
@@ -1353,7 +1636,7 @@ class BrowserTests(unittest.TestCase):
             {"name": "Unknown", "ratingsAverage": "invalid"}
         )
         self.addCleanup(dialog.close)
-        self.assertEqual(dialog.fields["Author"].text(), "Not available")
+        self.assertEqual(dialog.author.text(), "by unknown author")
         self.assertEqual(dialog.fields["Rating"].text(), "Unavailable (invalid rating)")
         self.assertFalse(dialog.thumbnail.pixmap().isNull())
 
@@ -1793,7 +2076,9 @@ class BrowserTests(unittest.TestCase):
         self.app.processEvents()
         point = grid.visualItemRect(item).center()
         drags = []
+        clicks = []
         grid.drag_requested.connect(drags.append)
+        grid.asset_clicked.connect(clicks.append)
 
         def move(delta):
             target = point + QPoint(delta, 0)
@@ -1817,9 +2102,53 @@ class BrowserTests(unittest.TestCase):
             QTest.mouseRelease(grid.viewport(), Qt.LeftButton, pos=point)
             self.assertIsNone(grid.press_item)
             self.assertIsNone(grid.press_position)
+            self.assertEqual(clicks, [], "a drag released over the item is no click")
+            QTest.mouseClick(grid.viewport(), Qt.LeftButton, pos=point)
+            self.assertEqual(clicks, [item])
+            for kind in (QEvent.MouseButtonDblClick, QEvent.MouseButtonRelease):
+                held = (
+                    Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+                )
+                QApplication.sendEvent(
+                    grid.viewport(),
+                    QMouseEvent(
+                        kind,
+                        QPointF(point),
+                        QPointF(grid.viewport().mapToGlobal(point)),
+                        Qt.LeftButton,
+                        held,
+                        Qt.NoModifier,
+                    ),
+                )
+            self.assertEqual(clicks, [item], "a double-click places only once")
         finally:
             grid.close()
             grid.deleteLater()
+
+    def test_click_places_model_at_the_world_origin(self):
+        from bk_houdini import placement
+
+        parent = Mock()
+        parent.childTypeCategory.return_value = hou.lopNodeTypeCategory()
+        asset = {"assetType": "model", "name": "Car"}
+        messages = []
+        with (
+            patch.object(hou, "qt", Mock(mainWindow=lambda: None), create=True),
+            patch.object(placement, "AssetDownload") as download,
+            patch.object(placement, "resolve_blender_executable", return_value="b"),
+            patch.object(placement.settings, "load"),
+            patch.object(placement, "origin_network", return_value=parent),
+            patch.object(placement, "place_usd") as place,
+        ):
+            job = placement.place_at_origin(asset, status=messages.append)
+            download.return_value.start.assert_called_once()
+            job._finished("car.usda")
+        place.assert_called_once_with(
+            "car.usda", parent, (0, 0, 0), (0, 1, 0), 0.0, asset=asset
+        )
+        self.assertIn("added at the origin", messages[-1])
+        with self.assertRaisesRegex(ValueError, "models and scenes"):
+            placement.place_at_origin({"assetType": "material"})
 
     def test_browser_fills_viewport_and_loads_on_scroll(self):
         from bk_houdini import browser, settings
@@ -2737,12 +3066,20 @@ class PlacementTests(unittest.TestCase):
                     stage.GetPrimAtPath(target_root + "/Second")
                 ).ComputeBoundMaterial()
                 self.assertFalse(other)
-                merge = node.input(0).input(0)
+                # The material joins the asset's own branch, before the merge.
+                self.assertEqual(node.input(0).input(0), original)
+                merge = parent.displayNode()
+                self.assertEqual(merge.userData("blendkit.role"), "asset_merge")
+                self.assertEqual(merge.inputs(), (node,))
+                material, _ = UsdShade.MaterialBindingAPI(
+                    merge.stage().GetPrimAtPath(target_root + "/First")
+                ).ComputeBoundMaterial()
+                self.assertTrue(material)
                 previous_inputs = merge.inputs()
                 another = place_usd(target_path, parent, position=(3, 0, 0))
-                self.assertEqual(parent.displayNode(), node)
+                self.assertEqual(parent.displayNode(), merge)
                 self.assertEqual(merge.inputs(), previous_inputs + (another,))
-                updated = node.stage()
+                updated = merge.stage()
                 self.assertTrue(
                     updated.GetPrimAtPath(
                         another.input(0).parm("primpath1").eval() + "/First"
@@ -2752,10 +3089,46 @@ class PlacementTests(unittest.TestCase):
                     updated.GetPrimAtPath(target_root + "/First")
                 ).ComputeBoundMaterial()
                 self.assertEqual(material_after.GetPath(), material.GetPath())
+                # A placed model: the material goes after its transform.
+                placed_root = another.input(0).parm("primpath1").eval()
+                second = place_usd(
+                    material_path, parent, material_target=placed_root + "/Second"
+                )
+                self.assertEqual(second.input(0).input(0), another)
+                self.assertEqual(merge.input(1), second)
+                previous_inputs = merge.inputs()
+                self.assertTrue(
+                    UsdShade.MaterialBindingAPI(
+                        merge.stage().GetPrimAtPath(placed_root + "/Second")
+                    ).ComputeBoundMaterial()[0]
+                )
                 count = len(parent.children())
                 with self.assertRaisesRegex(ValueError, "no longer exists"):
                     place_usd(material_path, parent, material_target="/Missing")
                 self.assertEqual(len(parent.children()), count)
+                self.assertEqual(parent.displayNode(), merge)
+                self.assertEqual(merge.inputs(), previous_inputs)
+            finally:
+                parent.destroy()
+
+    @needs_houdini
+    def test_material_on_own_geometry_is_assigned_after_the_display_node(self):
+        from bk_houdini.import_usd import place_usd
+
+        with tempfile.TemporaryDirectory() as directory:
+            material_path = str(Path(directory) / "material.usda")
+            source = Usd.Stage.CreateNew(material_path)
+            root = UsdGeom.Xform.Define(source, "/Asset").GetPrim()
+            UsdShade.Material.Define(source, "/Asset/Looks/Surface")
+            source.SetDefaultPrim(root)
+            source.GetRootLayer().Save()
+            parent = hou.node("/stage").createNode("subnet", "own_geometry_test")
+            try:
+                cube = parent.createNode("cube")
+                cube.setDisplayFlag(True)
+                prim = cube.stage().GetPseudoRoot().GetChildren()[0].GetPath()
+                node = place_usd(material_path, parent, material_target=str(prim))
+                self.assertEqual(node.input(0).input(0), cube)
                 self.assertEqual(parent.displayNode(), node)
             finally:
                 parent.destroy()
@@ -2863,6 +3236,197 @@ class FakeBrowserBridge(FakeAccountBridge):
     search_requested = Signal(str, str, str, object, str, str)
     results = Signal(str, object)
     thumbnail = Signal(str, str)
+
+
+COLLECTIONS = [
+    {
+        "assetType": "collection",
+        "id": "u1",
+        "assetBaseId": "u1",
+        "name": "Sofas",
+        "itemCount": 3,
+    },
+    {
+        "assetType": "collection",
+        "id": "u2",
+        "assetBaseId": "u2",
+        "name": "Lamps",
+        "itemCount": 1,
+    },
+]
+
+
+class CollectionTests(unittest.TestCase):
+    def setUp(self):
+        from bk_houdini import asset_collections, auth, browser, client, settings
+
+        self.app = QApplication.instance() or QApplication([])
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.bridge = FakeBrowserBridge()
+        self.requests = []
+        self.bridge.search_requested.connect(lambda *args: self.requests.append(args))
+        self.listings = []
+
+        def fetch_listing(url, api_key=""):
+            self.listings.append(url)
+            return list(COLLECTIONS), 2, ""
+
+        self.patches = [
+            patch.object(
+                auth, "_session_path", return_value=self.root / "session.json"
+            ),
+            patch.object(
+                auth,
+                "blender_preferences_path",
+                return_value=self.root / "config" / "preferences.json",
+            ),
+            patch.object(auth, "_account", None),
+            patch.object(client, "bridge", return_value=self.bridge),
+            patch.object(browser.client, "bridge", return_value=self.bridge),
+            patch.object(settings, "_path", return_value=self.root / "prefs.json"),
+            patch.object(asset_collections, "fetch_listing", side_effect=fetch_listing),
+            patch.object(asset_collections, "fetch_cover", return_value=""),
+            patch.object(
+                browser._collection_pool,
+                "submit",
+                side_effect=lambda func, *args: func(*args),
+            ),
+        ]
+        for active in self.patches:
+            active.start()
+        client.set_api_key("")
+        self.widget = browser.Browser()
+        self.widget.resize(900, 600)
+        self.widget.show()
+        QTest.qWait(20)
+
+    def tearDown(self):
+        from bk_houdini import client
+
+        self.widget.close()
+        for active in reversed(self.patches):
+            active.stop()
+        client.set_api_key("")
+        self.directory.cleanup()
+
+    def _select_collections(self):
+        index = self.widget.asset_type.findData("collection")
+        self.widget.asset_type.setCurrentIndex(index)
+        QTest.qWait(20)
+
+    def test_module_urls_and_parsing(self):
+        from bk_houdini import asset_collections
+
+        with patch.dict("os.environ", {"BLENDKIT_SERVER": "https://example.test/"}):
+            url = asset_collections.list_url("bookmarked", " sofa ")
+            self.assertEqual(
+                asset_collections.page_url(
+                    "https://evil.test/api/v1/collections/?page=2"
+                ),
+                "https://example.test/api/v1/collections/?page=2",
+            )
+        parts = urlsplit(url)
+        self.assertEqual(parts.netloc, "example.test")
+        self.assertEqual(parse_qs(parts.query)["scope"], ["bookmarked"])
+        self.assertEqual(parse_qs(parts.query)["search"], ["sofa"])
+        results, total, next_url = asset_collections.parse_listing(
+            {"count": 1, "results": [{"uuid": "u1", "title": ""}, {"uuid": ""}]}
+        )
+        self.assertEqual([r["name"] for r in results], ["Untitled collection"])
+        self.assertEqual((total, next_url), (1, ""))
+        preview = {
+            "assets": [
+                {"assetType": "brush", "thumbnailUrl": "https://x/b.png"},
+                {"assetType": "hdr", "thumbnailUrl": "https://x/h.png"},
+            ]
+        }
+        self.assertEqual(
+            asset_collections.cover_url(preview, ("model", "hdr")), "https://x/h.png"
+        )
+
+    def test_tab_lists_collections_and_opens_one(self):
+        self.requests.clear()
+        self._select_collections()
+
+        self.assertEqual(self.requests, [])
+        self.assertIn("scope=all", self.listings[-1])
+        grid = self.widget.grid
+        self.assertEqual(
+            [grid.item(i).text() for i in range(grid.count())],
+            ["Sofas", "Lamps"],
+        )
+        self.assertIsNone(
+            grid.bookmark_badge_at(grid.visualItemRect(grid.item(0)).center())
+        )
+
+        QTest.mouseClick(
+            grid.viewport(),
+            Qt.LeftButton,
+            pos=grid.visualItemRect(grid.item(0)).center(),
+        )
+        QTest.qWait(20)
+        request_id, _query, asset_type, options, _cache_dir, _next_url = self.requests[
+            -1
+        ]
+        self.assertEqual(asset_type, "model,material,scene,hdr")
+        self.assertEqual(options["filters"]["collection"], "u1")
+        self.assertFalse(self.widget.collection_header.isHidden())
+        self.assertEqual(self.widget.collection_title.text(), "Sofas")
+
+        self.bridge.results.emit(request_id, {"results": [], "count": 0, "next": None})
+        QTest.qWait(20)
+        self.assertEqual(
+            self.widget.status.text(),
+            "This collection has no assets that can be used in Houdini.",
+        )
+
+    def test_cover_gets_the_curled_corner_with_the_count(self):
+        from bk_houdini import browser
+
+        cover = Path(self.directory.name) / "cover.png"
+        image = QImage(100, 100, QImage.Format_RGB32)
+        image.fill(QColor("#ff0000"))
+        image.save(str(cover))
+        icon = browser.thumbnail_icon({**COLLECTIONS[0], "price": 5}, cover, 100)
+        painted = icon.pixmap(100, 100).toImage()
+        flap = QColor(painted.pixel(3, 3))
+        self.assertLess(abs(flap.red() - flap.green()), 40)
+        self.assertEqual(QColor(painted.pixel(80, 50)).name(), "#ff0000")
+        # The price pill sits at the bottom centre.
+        self.assertEqual(QColor(painted.pixel(50, 77)).name(), "#9620d1")
+
+    def test_back_and_other_tabs_close_the_collection(self):
+        self._select_collections()
+        self.widget._set_collection(COLLECTIONS[1])
+        self.listings.clear()
+        self.widget.collection_back.click()
+        QTest.qWait(20)
+        self.assertIsNone(self.widget.open_collection)
+        self.assertEqual(len(self.listings), 1)
+        self.assertTrue(self.widget.collection_header.isHidden())
+
+        self.widget._set_collection(COLLECTIONS[1])
+        self.widget.asset_type.setCurrentIndex(self.widget.asset_type.findData("model"))
+        QTest.qWait(20)
+        self.assertIsNone(self.widget.open_collection)
+        self.assertEqual(self.requests[-1][2], "model")
+        self.assertNotIn("collection", self.requests[-1][3]["filters"])
+
+    def test_collection_searches_share_one_thumbnail_cache(self):
+        from bk_houdini import client
+
+        self.assertEqual(client.search_cache_name("model"), "model")
+        self.assertEqual(client.search_cache_name("model,hdr"), "collection_assets")
+        url = client.build_search_url(
+            "https://example.test",
+            "",
+            "model,material,scene,hdr",
+            False,
+            options={"filters": {"collection": "u1"}},
+        )
+        self.assertIn("asset_type:model,material,scene,hdr", url)
+        self.assertIn("collection:u1", url)
 
 
 class BlenderParityTests(unittest.TestCase):
@@ -3450,6 +4014,237 @@ class BlenderParityTests(unittest.TestCase):
         self.assertIn("Sunset: Disk full", failures[0])
         self.assertIn("Downloading (40%)", failures[0])
         self.assertIn("Open Client log", failures[0])
+
+
+class FakeCollectionsServer:
+    """The parts of the collections API the module uses."""
+
+    def __init__(self):
+        self.collections = {
+            "ropes": {"title": "Ropes", "assets": ["a1", "a2"], "revision": 1},
+            "ships": {"title": "ships", "assets": [], "revision": 1},
+        }
+        self.foreign = ["theirs"]
+        self.conflicts = 0
+        self.refuse = ""
+        self.puts = []
+
+    def send(self, method, path, api_key, data=None):
+        if "?" in path:
+            return self._listing(*path.split("?"))
+        if method == "POST":
+            self.collections["new"] = {
+                "title": data["title"],
+                "assets": [],
+                "revision": 1,
+            }
+            return {"uuid": "new", "title": data["title"]}
+        collection = self.collections[path.split("/")[0]]
+        if method == "PUT":
+            self.puts.append(data)
+            if self.refuse:
+                raise self.error(400, {"detail": {"asset_uuids": [self.refuse]}})
+            if self.conflicts:
+                self.conflicts -= 1
+                collection["assets"].append(f"other{self.conflicts}")
+                collection["revision"] += 1
+                raise self.error(409, {"detail": "The collection changed."})
+            assert data["revision"] == collection["revision"]
+            collection["assets"] = data["asset_uuids"]
+            collection["revision"] += 1
+        return {
+            "revision": collection["revision"],
+            "assetUuids": list(collection["assets"]),
+        }
+
+    def _listing(self, path, query):
+        if path.startswith("containing/"):
+            asset = path.split("/")[1]
+            ids = self.foreign + [
+                i for i, c in self.collections.items() if asset in c["assets"]
+            ]
+            return {"results": [{"uuid": i} for i in ids]}
+        ids = sorted(self.collections, reverse=True)
+        page = 1 if "page=2" in query else 0
+        half = (len(ids) + 1) // 2
+        results = [
+            {
+                "uuid": i,
+                "title": self.collections[i]["title"],
+                "itemCount": len(self.collections[i]["assets"]),
+            }
+            for i in (ids[half:] if page else ids[:half])
+        ]
+        return {
+            "results": results,
+            "next": "" if page else "https://proxy.test/x/?page=2&scope=mine",
+        }
+
+    @staticmethod
+    def error(code, body):
+        return urllib.error.HTTPError(
+            "url", code, "refused", {}, io.BytesIO(json.dumps(body).encode())
+        )
+
+
+class CollectionMembershipTests(unittest.TestCase):
+    def setUp(self):
+        from bk_houdini import collection_membership as membership
+
+        self.app = QApplication.instance() or QApplication([])
+        self.server = FakeCollectionsServer()
+        patcher = patch.object(membership, "_send", self.server.send)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.membership = membership
+        membership.clear_cache()
+
+    def test_load_ticks_the_users_collections_with_the_asset(self):
+        entries = self.membership.load("a1", "key")
+        self.assertEqual(
+            [(e["id"], e["count"], e["contains"]) for e in entries],
+            [("ropes", 2, True), ("ships", 0, False)],
+        )
+
+    def test_adding_and_removing_keep_the_other_assets(self):
+        self.assertEqual(
+            self.membership.set_in_collection("ropes", "a3", True, "key"), 3
+        )
+        self.assertEqual(self.server.collections["ropes"]["assets"], ["a1", "a2", "a3"])
+        self.assertEqual(
+            self.membership.set_in_collection("ropes", "a1", False, "key"), 2
+        )
+        self.assertEqual(self.server.collections["ropes"]["assets"], ["a2", "a3"])
+
+    def test_nothing_is_saved_when_the_asset_is_there_already(self):
+        self.assertEqual(
+            self.membership.set_in_collection("ropes", "a1", True, "key"), 2
+        )
+        self.assertEqual(self.server.puts, [])
+
+    def test_changes_made_elsewhere_are_kept(self):
+        self.server.conflicts = 2
+        self.membership.set_in_collection("ropes", "a3", True, "key")
+        self.assertEqual(
+            self.server.collections["ropes"]["assets"],
+            ["a1", "a2", "other1", "other0", "a3"],
+        )
+
+    def test_endless_conflicts_are_reported(self):
+        self.server.conflicts = 99
+        with self.assertRaisesRegex(
+            self.membership.CollectionError, "The collection changed"
+        ):
+            self.membership.set_in_collection("ropes", "a3", True, "key")
+
+    def test_the_servers_explanation_is_shown(self):
+        self.server.refuse = "This collection has too many assets."
+        with self.assertRaisesRegex(self.membership.CollectionError, "too many assets"):
+            self.membership.set_in_collection("ropes", "a3", True, "key")
+
+    def test_a_created_collection_has_the_asset(self):
+        self.membership.create("Castle", "a1", "key")
+        self.assertEqual(
+            self.server.collections["new"],
+            {"title": "Castle", "assets": ["a1"], "revision": 2},
+        )
+
+    def _wait(self, condition):
+        for _ in range(200):
+            QTest.qWait(10)
+            if condition():
+                return
+        self.fail("timed out waiting for the list")
+
+    def _open(self):
+        from bk_houdini.collections_popup import open_collections
+
+        anchor = QWidget()
+        self.addCleanup(anchor.deleteLater)
+        popup = open_collections({"name": "Rope", "assetBaseId": "a1"}, anchor)
+        self.counts = []
+        popup.counted.connect(self.counts.append)
+        self.addCleanup(popup.close)
+        self._wait(lambda: popup.rows)
+        return popup
+
+    def _shown(self, popup):
+        return [(row.text(), row.entry["count"], row.isChecked()) for row in popup.rows]
+
+    def test_clicking_rows_adds_and_removes_the_asset(self):
+        popup = self._open()
+        self.assertEqual(self._shown(popup), [("Ropes", 2, True), ("ships", 0, False)])
+        popup.rows[1].click()
+        self._wait(lambda: self._shown(popup)[1] == ("ships", 1, True))
+        popup.rows[0].click()
+        self._wait(lambda: self._shown(popup)[0] == ("Ropes", 1, False))
+        self.assertEqual(self.server.collections["ropes"]["assets"], ["a2"])
+        self.assertEqual((self.counts[0], max(self.counts), self.counts[-1]), (1, 2, 1))
+
+    def test_refused_change_is_unticked_and_explained(self):
+        popup = self._open()
+        self.server.refuse = "Too many assets."
+        row = popup.rows[1]
+        row.click()
+        self._wait(lambda: popup.rows[1] is not row)
+        self.assertFalse(popup.rows[1].isChecked())
+        self.assertIn("Too many assets.", popup.status.text())
+
+    def test_create_needs_a_name_and_ticks_the_new_collection(self):
+        popup = self._open()
+        popup.new_title.setText("  ")
+        self.assertFalse(popup.create_button.isEnabled())
+        popup.new_title.setText("Castle")
+        popup.create_button.click()
+        self._wait(lambda: len(popup.rows) == 3)
+        self.assertIn(("Castle", 1, True), self._shown(popup))
+
+    def test_long_lists_can_be_filtered(self):
+        for index in range(20):
+            self.server.collections[f"c{index}"] = {
+                "title": f"Set {index}",
+                "assets": [],
+                "revision": 1,
+            }
+        popup = self._open()
+        self.assertFalse(popup.filter.isHidden())
+        popup.filter.setText("SET 1")
+        shown = [row.text() for row in popup.rows if not row.isHidden()]
+        self.assertEqual(len(shown), 11)
+        self.assertTrue(all(title.startswith("Set 1") for title in shown))
+
+    def test_loaded_collections_are_remembered_and_follow_changes(self):
+        self.membership.load("a1", "key")
+        self.server.collections["ships"]["title"] = "renamed elsewhere"
+        self.assertEqual(self.membership.load("a1", "key")[1]["title"], "ships")
+        self.membership.set_in_collection("ships", "a1", True, "key")
+        known = self.membership.cached("a1", "key")
+        self.assertEqual((known[1]["count"], known[1]["contains"]), (1, True))
+        self.assertIsNone(self.membership.cached("a1", "another user"))
+        self.assertIsNone(self.membership.cached("a2", "key"))
+        self.membership.create("Castle", "a1", "key")
+        self.assertEqual(len(self.membership.load("a1", "key")), 3)
+
+    def test_preloaded_list_opens_at_once(self):
+        popup = self._open()
+        popup.close()
+        from bk_houdini.collections_popup import open_collections
+
+        anchor = QWidget()
+        self.addCleanup(anchor.deleteLater)
+        again = open_collections({"assetBaseId": "a1"}, anchor)
+        self.addCleanup(again.close)
+        self.assertEqual(len(again.rows), 2)
+        self.assertTrue(again.status.isHidden())
+
+    def test_list_loaded_before_a_change_was_saved_keeps_the_tick(self):
+        popup = self._open()
+        stale = self.membership.load("a1", popup._api_key)
+        popup.rows[1].click()
+        popup._loaded(stale, "")
+        self.assertEqual([row.isChecked() for row in popup.rows], [True, True])
+        self._wait(lambda: not popup._pending)
+        self.assertEqual([row.isChecked() for row in popup.rows], [True, True])
 
 
 if __name__ == "__main__":

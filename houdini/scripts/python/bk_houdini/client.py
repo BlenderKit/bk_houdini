@@ -1,5 +1,6 @@
 """Blendkit Client search and thumbnail tasks."""
 
+import atexit
 import json
 import logging
 import os
@@ -566,6 +567,8 @@ class ClientBridge(QObject):
         self.worker.login_url.connect(self.login_url)
         self.thread.start()
         parent.aboutToQuit.connect(self.shutdown)
+        # Houdini exits without aboutToQuit, only Python's exit handlers run.
+        atexit.register(self.shutdown)
 
     @Slot(object)
     def _store_settings(self, snapshot):
@@ -583,8 +586,12 @@ class ClientBridge(QObject):
         return bool(shared.get("usage_data_opt_out", False))
 
     def shutdown(self):
-        self.thread.quit()
-        self.thread.wait()
+        atexit.unregister(self.shutdown)
+        try:
+            self.thread.quit()
+            self.thread.wait(3000)
+        except RuntimeError:
+            pass  # Qt already deleted the thread
         self.worker.unsubscribe()
 
 

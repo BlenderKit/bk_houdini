@@ -569,6 +569,20 @@ class VertexNormalsTests(unittest.TestCase):
             Sdf.Layer.Find(str(wrapper)).Reload()
 
 
+class ClientShutdownTests(unittest.TestCase):
+    def test_client_is_told_when_houdini_exits_without_about_to_quit(self):
+        from bk_houdini import client
+
+        with patch.object(client.atexit, "register") as register:
+            bridge = client.ClientBridge(QApplication.instance())
+        bridge.worker.port = 1234
+        with patch.object(client, "_request") as request:
+            register.call_args.args[0]()
+        self.assertTrue(bridge.thread.isFinished())
+        self.assertEqual(request.call_args.args[2], "/addons/unsubscribe")
+        self.assertEqual(request.call_args.args[3]["app_id"], client.os.getpid())
+
+
 class ViewportMaterialTests(unittest.TestCase):
     """Meshes above the viewport's limit show a UsdPreviewSurface there."""
 

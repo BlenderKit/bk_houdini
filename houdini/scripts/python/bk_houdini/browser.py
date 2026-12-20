@@ -1,15 +1,17 @@
 """Dockable Blendkit asset browser."""
 
+import logging
 import math
 import os
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import hou
-from qtpy.QtCore import QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
-from qtpy.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from qtpy.QtCore import QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from qtpy.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from qtpy.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -36,8 +38,10 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from . import auth, client, settings
+from . import asset_collections, auth, client, settings
+from .collections_popup import open_collections, preload
 
+LOG = logging.getLogger(__name__)
 ICONS = Path(__file__).parent / "data" / "icons"
 VERIFY_ICONS = {
     "ready": "vs_ready.png",
@@ -52,7 +56,13 @@ ASSET_TYPES = (
     ("Materials", "material"),
     ("Scenes", "scene"),
     ("HDRIs", "hdr"),
+    ("Collections", asset_collections.ASSET_TYPE),
 )
+PLACEABLE_TYPES = tuple(
+    value for _, value in ASSET_TYPES if value != asset_collections.ASSET_TYPE
+)
+"""Asset types an open collection's assets are searched in."""
+COLLECTION_ASSETS = ",".join(PLACEABLE_TYPES)
 CLIPBOARD_TYPES = ("model", "material", "scene", "hdr")
 WORK_HOURS = {
     "model": (0, 0.5, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 50, 100, 150, 200, 250),
@@ -107,7 +117,69 @@ BADGE_SIZE = 20
 """Size of the badges drawn on thumbnails (price, lock, verification, bookmark)."""
 
 
+# Curled top-left page corner of collection tiles, as in the Blender add-on:
+# share of the tile it covers, and where the item count sits on the flap
+# (fractions of the corner image).
+COLLECTION_CORNER_SIZE = 0.46
+COLLECTION_CORNER_TEXT_CENTER = (0.2, 0.21)
+
+
+def paint_collection_corner(painter, size, count):
+    """Paint the curled corner with the collection's item count in the top left."""
+    corner = QPixmap(str(ICONS / "collection_corner.png"))
+    if corner.isNull():
+        return
+    side = int(size * COLLECTION_CORNER_SIZE)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform)
+    painter.drawPixmap(0, 0, side, side, corner)
+    font = QFont(painter.font())
+    font.setBold(True)
+    font.setPixelSize(max(9, int(side * 0.2)))
+    painter.setFont(font)
+    painter.setPen(Qt.white)
+    box = side * 0.4
+    center_x = side * COLLECTION_CORNER_TEXT_CENTER[0]
+    center_y = side * COLLECTION_CORNER_TEXT_CENTER[1]
+    painter.drawText(
+        QRectF(center_x - box / 2, center_y - box / 2, box, box),
+        Qt.AlignCenter,
+        str(count),
+    )
+
+
+def collection_icon(collection, path, size):
+    """A collection tile: its cover with the curled corner, and price at the bottom."""
+    pixmap = QPixmap(str(path))
+    loaded = not pixmap.isNull()
+    if not loaded:
+        pixmap = QPixmap(str(ICONS / "thumbnail_notready.jpg"))
+    pixmap = pixmap.scaled(
+        size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+    )
+    pixmap = pixmap.copy(
+        (pixmap.width() - size) // 2, (pixmap.height() - size) // 2, size, size
+    )
+    if not loaded:
+        return QIcon(pixmap)  # as in Blender, the corner shows once the cover is in
+    painter = QPainter(pixmap)
+    paint_collection_corner(painter, size, int(collection.get("itemCount") or 0))
+    price = asset_collections.price_label(collection)
+    if price:
+        font = QFont(painter.font())
+        font.setPixelSize(12)
+        painter.setFont(font)
+        width = painter.fontMetrics().horizontalAdvance(price) + 12
+        left = (size - width) // 2
+        painter.fillRect(left, size - 24, width, 20, QColor("#9620d1"))
+        painter.drawText(QRectF(left, size - 24, width, 20), Qt.AlignCenter, price)
+    painter.end()
+    return QIcon(pixmap)
+
+
 def thumbnail_icon(asset, path, size):
+    if asset.get("assetType") == asset_collections.ASSET_TYPE:
+        return collection_icon(asset, path, size)
     pixmap = QPixmap(str(path))
     if pixmap.isNull():
         pixmap = QPixmap(str(ICONS / "thumbnail_notready.jpg"))
@@ -160,8 +232,88 @@ def cached_thumbnail(asset, directory):
     return None
 
 
+CARD_STYLE = """
+QDialog, QScrollArea, QWidget#body { background: #1e1e1e; border: none; }
+QLabel { color: #dedede; }
+QLabel#title { font-size: 20px; font-weight: bold; }
+QLabel#section { font-size: 14px; font-weight: bold; }
+QLabel#muted { color: #9a9a9a; }
+QLabel#rating { color: #f5c33b; }
+QFrame#line { background: #383838; border: none; }
+QLineEdit { background: #2a2a2a; color: #dedede; border: 1px solid #444;
+            border-radius: 3px; padding: 6px 8px; }
+QPushButton { background: #3a3a3a; color: #dedede; border: none;
+              border-radius: 4px; padding: 7px 14px; }
+QPushButton:hover { background: #4a4a4a; }
+QPushButton#link { background: transparent; color: #5aa9e6; padding: 0;
+                   text-align: left; }
+QPushButton#link:hover { color: #8cc8f5; }
+"""
+CARD_WIDTH = 600
+CARD_MARGIN = 18
+LICENSES = {
+    "royalty_free": "Royalty Free",
+    "cc_zero": "CC0",
+    "cc-zero": "CC0",
+    "cc0": "CC0",
+    "editorial": "Editorial",
+    "commercial": "Commercial",
+}
+
+
+def card_button(text, name=""):
+    """Button for the asset card; Enter in a text field never presses it."""
+    button = QPushButton(text)
+    button.setObjectName(name)
+    button.setAutoDefault(False)
+    button.setCursor(Qt.PointingHandCursor)
+    return button
+
+
+def card_label(text, name=""):
+    label = QLabel(str(text))
+    label.setObjectName(name)
+    label.setTextFormat(Qt.PlainText)
+    label.setWordWrap(True)
+    label.setTextInteractionFlags(
+        Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+    )
+    return label
+
+
+def asset_facts(asset):
+    """Type, price, license and downloads, leaving out what is not known."""
+    license_name = str(asset.get("license") or "").lower()
+    price = asset.get("priceExVatFormatted") or asset.get("price") or ""
+    downloads = asset.get("downloadCount")
+    facts = (
+        str(asset.get("assetType") or "").capitalize(),
+        "Free" if asset.get("isFree") else str(price),
+        LICENSES.get(license_name, license_name.replace("_", " ").title()),
+        f"{downloads} downloads" if downloads else "",
+    )
+    return "  \u00b7  ".join(fact for fact in facts if fact)
+
+
+def rating_text(asset):
+    average = asset.get("ratingsAverage")
+    count = asset.get("ratingsCount")
+    quality = average.get("quality") if isinstance(average, dict) else average
+    count = (count.get("quality") if isinstance(count, dict) else count) or 0
+    if not quality:
+        return "Not rated yet"
+    if (
+        not isinstance(quality, (int, float))
+        or not math.isfinite(quality)
+        or not 0 <= quality <= 10
+    ):
+        return "Unavailable (invalid rating)"
+    plural = "" if count == 1 else "s"
+    return f"\u2605 {quality:.1f} / 10   ({count} rating{plural})"
+
+
 class AssetDetailDialog(QDialog):
-    """Non-modal asset details, following Maya's thumbnail and metadata layout."""
+    """Non-modal asset card: what the asset is, actions, your rating, comments."""
 
     author_requested = Signal(object)
     view_requested = Signal()
@@ -170,187 +322,218 @@ class AssetDetailDialog(QDialog):
     def __init__(self, asset, parent=None, thumb_path=""):
         super().__init__(parent)
         self.asset = asset
-        self.setWindowTitle(str(asset.get("name") or "Asset details"))
+        self.account = auth.account()
+        self.asset_id = str(asset.get("id") or "")
+        self.base_id = str(asset.get("assetBaseId") or "")
+        self.updating = False
+        self.fields = {}
+        self.setWindowTitle("Asset details")
         self.setWindowModality(Qt.NonModal)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setMinimumWidth(420)
-        self.resize(520, 460)
+        self.setStyleSheet(CARD_STYLE)
+        self.setMinimumWidth(CARD_WIDTH)
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
         body = QWidget()
-        content = QVBoxLayout(body)
+        body.setObjectName("body")
+        self.content = QVBoxLayout(body)
+        self.content.setContentsMargins(
+            CARD_MARGIN, CARD_MARGIN, CARD_MARGIN, CARD_MARGIN
+        )
+        self.content.setSpacing(12)
+        self._add_header(thumb_path)
+        self._add_actions()
+        self._add_description()
+        if self.account.logged_in:
+            self._add_rating()
+        self._add_comments()
+        scroll.setWidget(body)
+        root.addWidget(scroll)
+        self._fit()
+        self.account.comments_changed.connect(self._comments_changed)
+        self.account.message.connect(self._account_message)
+        self.account.request_comments(self.base_id)
+
+    def _fit(self):
+        """Make the window as tall as its content, within the screen."""
+        width = max(self.width(), CARD_WIDTH) if self.isVisible() else CARD_WIDTH
+        self.content.invalidate()
+        height = self.content.totalHeightForWidth(width)
+        screen = QApplication.screenAt(self.pos()) if self.isVisible() else None
+        if screen:
+            # 36 px for the title bar, which is not part of the window's size.
+            available = screen.availableGeometry()
+            height = min(height, available.height() - 36)
+            top = min(self.y(), available.bottom() - height - 36)
+            self.move(self.x(), max(available.top(), top))
+        self.resize(width, height)
+
+    def _add_header(self, thumb_path):
+        """Thumbnail with the name, author and key facts beside it."""
         header = QHBoxLayout()
+        header.setSpacing(16)
         self.thumbnail = QLabel()
-        self.thumbnail.setFixedSize(128, 128)
+        self.thumbnail.setFixedSize(150, 150)
         self.thumbnail.setAlignment(Qt.AlignCenter)
         self._set_thumbnail(thumb_path)
         header.addWidget(self.thumbnail, 0, Qt.AlignTop)
-        self.info = QFormLayout()
-        self.fields = {}
-        author = asset.get("author") or {}
-
-        def row(label, value):
-            widget = QLabel(str(value) if value not in (None, "") else "Not available")
-            widget.setTextFormat(Qt.PlainText)
-            widget.setWordWrap(True)
-            widget.setTextInteractionFlags(
-                Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
-            )
-            self.fields[label] = widget
-            self.info.addRow(label, widget)
-
-        row("Name", asset.get("name"))
-        row("Author", author.get("fullName") or asset.get("authorUsername"))
-        row("Type", str(asset.get("assetType") or "").capitalize())
-        row(
-            "Price",
-            "FREE"
-            if asset.get("isFree")
-            else asset.get("priceExVatFormatted") or asset.get("price"),
-        )
-        license_name = str(asset.get("license") or "").lower()
-        row(
-            "License",
-            {
-                "royalty_free": "Royalty Free",
-                "cc_zero": "CC0",
-                "cc-zero": "CC0",
-                "cc0": "CC0",
-                "editorial": "Editorial",
-                "commercial": "Commercial",
-            }.get(license_name, license_name.replace("_", " ").title()),
-        )
-        row("Downloads", asset.get("downloadCount"))
-        average = asset.get("ratingsAverage")
-        count = asset.get("ratingsCount")
-        quality = average.get("quality") if isinstance(average, dict) else average
-        count = count.get("quality") if isinstance(count, dict) else count
-        if quality is None:
-            rating = "Not rated"
-        elif (
-            isinstance(quality, (int, float))
-            and math.isfinite(quality)
-            and 0 <= quality <= 10
-        ):
-            filled = round(quality)
-            rating = "\u2605" * filled + "\u2606" * (10 - filled)
-            rating += f"  {quality:.1f}/10 ({count or 0})"
-        else:
-            rating = "Unavailable (invalid rating)"
-        row("Rating", rating)
-        self.fields["Rating"].setStyleSheet("color: #f5c33b;")
-        header.addLayout(self.info, 1)
-        content.addLayout(header)
-        for label, value in (
-            ("Description", asset.get("description")),
-            ("Tags", ", ".join(str(tag) for tag in asset.get("tags") or [])),
-        ):
-            if value:
-                content.addWidget(QLabel(label))
-                widget = QLabel(str(value))
-                widget.setTextFormat(Qt.PlainText)
-                widget.setWordWrap(True)
-                widget.setTextInteractionFlags(
-                    Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
-                )
-                self.fields[label] = widget
-                content.addWidget(widget)
-        self._add_account_section(content)
-        content.addStretch()
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
-        buttons = QHBoxLayout()
+        info = QVBoxLayout()
+        info.setSpacing(6)
+        author = self.asset.get("author") or {}
+        author_name = author.get("fullName") or self.asset.get("authorUsername")
+        rating = rating_text(self.asset)
+        self.fields = {
+            "Name": card_label(self.asset.get("name") or "Unnamed asset", "title"),
+            "Facts": card_label(asset_facts(self.asset)),
+            "Rating": card_label(
+                rating, "rating" if rating.startswith("\u2605") else "muted"
+            ),
+        }
+        info.addWidget(self.fields["Name"])
         if author.get("id"):
-            more = QPushButton("More by this author")
-            more.clicked.connect(lambda: self.author_requested.emit(author["id"]))
-            buttons.addWidget(more)
-        view = QPushButton("View on Blendkit.com")
-        view.setEnabled(bool(asset.get("assetBaseId") or asset.get("id")))
+            self.author = card_button(
+                f"by {author_name or 'this author'}".replace("&", "&&"), "link"
+            )
+            self.author.setToolTip("Show more from this author")
+            self.author.clicked.connect(
+                lambda: self.author_requested.emit(author["id"])
+            )
+            info.addWidget(self.author, 0, Qt.AlignLeft)
+        else:
+            self.author = card_label(f"by {author_name or 'unknown author'}", "muted")
+            info.addWidget(self.author)
+        info.addSpacing(4)
+        info.addWidget(self.fields["Facts"])
+        info.addWidget(self.fields["Rating"])
+        info.addStretch()
+        header.addLayout(info, 1)
+        self.content.addLayout(header)
+
+    def _add_actions(self):
+        """Bookmark, collections, the web page and placement, in one row."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        if self.account.logged_in:
+            self.bookmark = card_button("Bookmark")
+            self.bookmark.setCheckable(True)
+            self.bookmark.toggled.connect(self._show_bookmark)
+            self.bookmark.toggled.connect(self._send_bookmark)
+            self._show_bookmark(False)
+            row.addWidget(self.bookmark)
+            self.collect = card_button("Add to collection  \u25be")
+            self.collect.setToolTip(
+                "Add this asset to your collections, or remove it from them"
+            )
+            self.collect.setEnabled(bool(self.base_id))
+            self.collect.clicked.connect(self._open_collections)
+            row.addWidget(self.collect)
+            if self.base_id:
+                self.preload = preload(self.asset, self._collections_loaded)
+        row.addStretch()
+        view = card_button("View on Blendkit.com")
+        view.setEnabled(bool(self.base_id or self.asset_id))
         view.clicked.connect(self.view_requested)
-        buttons.addWidget(view)
-        actions = QPushButton("Actions...")
+        row.addWidget(view)
+        actions = card_button("Actions  \u25be")
         actions.clicked.connect(
             lambda: self.actions_requested.emit(
                 actions.mapToGlobal(actions.rect().bottomLeft())
             )
         )
-        buttons.addWidget(actions)
-        close = QPushButton("Close")
-        close.clicked.connect(self.close)
-        buttons.addWidget(close)
-        root.addLayout(buttons)
-        margins = root.contentsMargins()
-        content_width = 520 - margins.left() - margins.right() - 2 * scroll.frameWidth()
-        height = (
-            content.totalHeightForWidth(content_width)
-            + buttons.sizeHint().height()
-            + margins.top()
-            + margins.bottom()
-            + root.spacing()
-            + 2 * scroll.frameWidth()
-        )
-        self.resize(520, height)
+        row.addWidget(actions)
+        self.content.addLayout(row)
 
-    def _add_account_section(self, content):
-        self.account = auth.account()
-        self.asset_id = str(self.asset.get("id") or "")
-        self.base_id = str(self.asset.get("assetBaseId") or "")
-        self.updating = False
-        box = QWidget()
-        layout = QFormLayout(box)
-        layout.setContentsMargins(0, 8, 0, 0)
-        if not self.account.logged_in:
-            login = QPushButton("Log in to rate, bookmark and comment")
-            login.clicked.connect(lambda: self.account.login())
-            layout.addRow(login)
-        else:
-            self.quality = QComboBox()
-            self.quality.addItem("Not rated", 0)
-            for stars in range(1, 11):
-                self.quality.addItem("\u2605" * stars, stars)
-            self.quality.currentIndexChanged.connect(self._send_quality)
-            layout.addRow("Your quality rating", self.quality)
-            self.work_hours = QComboBox()
-            self.work_hours.addItem("Not rated", 0)
-            for hours in WORK_HOURS.get(str(self.asset.get("assetType")), ())[1:]:
-                self.work_hours.addItem(f"{hours:g} h", hours)
-            self.work_hours.currentIndexChanged.connect(self._send_work_hours)
-            layout.addRow("Your complexity estimate", self.work_hours)
-            row = QHBoxLayout()
-            self.bookmark = QPushButton(
-                QIcon(str(ICONS / "bookmark_empty.png")), "Bookmark"
-            )
-            self.bookmark.setCheckable(True)
-            self.bookmark.toggled.connect(self._send_bookmark)
-            row.addWidget(self.bookmark)
-            self.didnt_use = QPushButton("I didn't use this...")
-            self.didnt_use.clicked.connect(self._didnt_use_menu)
-            row.addWidget(self.didnt_use)
-            layout.addRow(row)
-            self.account.rating_changed.connect(self._rating_changed)
-            self.account.request_rating(self.asset_id)
-            self._rating_changed(self.asset_id)
-        content.addWidget(box)
-        content.addWidget(QLabel("Comments"))
-        self.comments = QLabel("Loading comments...")
-        self.comments.setTextFormat(Qt.PlainText)
-        self.comments.setWordWrap(True)
-        self.comments.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        content.addWidget(self.comments)
+    def _show_bookmark(self, marked):
+        name = "bookmark_full.png" if marked else "bookmark_empty.png"
+        self.bookmark.setIcon(QIcon(str(ICONS / name)))
+        self.bookmark.setText("Bookmarked" if marked else "Bookmark")
+
+    def _open_collections(self):
+        popup = open_collections(self.asset, self.collect)
+        popup.counted.connect(self._show_collection_count)
+
+    def _collections_loaded(self, entries, _message):
+        self._show_collection_count(sum(entry["contains"] for entry in entries))
+
+    def _show_collection_count(self, count):
+        text = "Add to collection"
+        if count:
+            text = f"In {count} collection{'' if count == 1 else 's'}"
+        self.collect.setText(f"{text}  \u25be")
+
+    def _add_line(self):
+        line = QFrame()
+        line.setObjectName("line")
+        line.setFixedHeight(1)
+        self.content.addWidget(line)
+
+    def _add_description(self):
+        description = str(self.asset.get("description") or "")
+        tags = ", ".join(str(tag) for tag in self.asset.get("tags") or [])
+        if description or tags:
+            self._add_line()
+        if description.strip():
+            self.fields["Description"] = card_label(description)
+            self.content.addWidget(self.fields["Description"])
+        if tags:
+            self.fields["Tags"] = card_label(f"Tags: {tags}", "muted")
+            self.content.addWidget(self.fields["Tags"])
+
+    def _add_rating(self):
+        self._add_line()
+        title_row = QHBoxLayout()
+        title_row.addWidget(card_label("Your rating", "section"), 1)
+        self.didnt_use = card_button("I didn't use this...", "link")
+        self.didnt_use.clicked.connect(self._didnt_use_menu)
+        title_row.addWidget(self.didnt_use)
+        self.content.addLayout(title_row)
+        form = QFormLayout()
+        form.setHorizontalSpacing(14)
+        form.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
+        form.setVerticalSpacing(8)
+        self.quality = QComboBox()
+        self.quality.addItem("Not rated", 0)
+        for stars in range(1, 11):
+            self.quality.addItem("\u2605" * stars, stars)
+        self.quality.currentIndexChanged.connect(self._send_quality)
+        form.addRow("Quality", self.quality)
+        self.work_hours = QComboBox()
+        self.work_hours.addItem("Not rated", 0)
+        hours_choices = WORK_HOURS.get(str(self.asset.get("assetType")), ())[1:]
+        for hours in hours_choices:
+            self.work_hours.addItem(f"{hours:g} h", hours)
+        self.work_hours.currentIndexChanged.connect(self._send_work_hours)
+        if hours_choices:
+            form.addRow("Complexity", self.work_hours)
+        self.content.addLayout(form)
+        self.account.rating_changed.connect(self._rating_changed)
+        self.account.request_rating(self.asset_id)
+        self._rating_changed(self.asset_id)
+
+    def _add_comments(self):
+        self._add_line()
+        self.comments_title = card_label("Comments", "section")
+        self.content.addWidget(self.comments_title)
+        self.comments = card_label("Loading comments...")
+        self.comments.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.content.addWidget(self.comments, 1)  # takes the spare height
         if self.account.logged_in:
             row = QHBoxLayout()
             self.comment_text = QLineEdit()
             self.comment_text.setPlaceholderText("Write a comment")
-            post = QPushButton("Post")
+            post = card_button("Post")
             post.clicked.connect(self._post_comment)
             self.comment_text.returnPressed.connect(self._post_comment)
             row.addWidget(self.comment_text, 1)
             row.addWidget(post)
-            content.addLayout(row)
-        self.account.comments_changed.connect(self._comments_changed)
-        self.account.message.connect(self._account_message)
-        self.account.request_comments(self.base_id)
+            self.content.addLayout(row)
+        else:
+            login = card_button("Log in to rate, bookmark and comment")
+            login.clicked.connect(lambda: self.account.login())
+            self.content.addWidget(login, 0, Qt.AlignLeft)
 
     def _account_message(self, text):
         self.setToolTip(text)
@@ -404,9 +587,12 @@ class AssetDetailDialog(QDialog):
             if not isinstance(comment, dict) or comment.get("isRemoved"):
                 continue
             indent = "    " * int(comment.get("level") or 0)
-            header = f"{comment.get('userName') or 'User'} - {comment.get('submitDate') or ''}"
+            when = str(comment.get("submitDate") or "")[:10]
+            header = f"{comment.get('userName') or 'User'} - {when}"
             lines.append(f"{indent}{header}\n{indent}{comment.get('comment') or ''}")
         self.comments.setText("\n\n".join(lines) or "No comments yet.")
+        self.comments_title.setText(f"Comments ({len(lines)})" if lines else "Comments")
+        self._fit()
 
     def _post_comment(self):
         try:
@@ -422,7 +608,7 @@ class AssetDetailDialog(QDialog):
             pixmap = QPixmap(str(ICONS / "thumbnail_notready.jpg"))
         self.thumbnail.setPixmap(
             pixmap.scaled(
-                128, 128, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+                150, 150, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
             )
         )
 
@@ -512,6 +698,8 @@ class BookmarkBadgeDelegate(QStyledItemDelegate):
         asset = index.data(Qt.UserRole)
         if not isinstance(asset, dict) or not asset.get("id"):
             return
+        if asset.get("assetType") == asset_collections.ASSET_TYPE:
+            return
         if not self.can_bookmark():
             return
         marked = self.is_bookmarked(asset["id"])
@@ -519,9 +707,49 @@ class BookmarkBadgeDelegate(QStyledItemDelegate):
             painter.drawPixmap(self.badge_rect(option, index), self.icons[marked])
 
 
+def is_collection(item):
+    asset = item.data(Qt.UserRole) if item is not None else None
+    return (
+        isinstance(asset, dict)
+        and asset.get("assetType") == asset_collections.ASSET_TYPE
+    )
+
+
+def thumbnail_dirs(cache_dir, asset):
+    """Thumbnail caches an asset's thumbnail may be in: its type's, then collections'."""
+    root = Path(cache_dir)
+    return (
+        root / f"{asset.get('assetType') or 'model'}_search",
+        root / f"{client.search_cache_name(COLLECTION_ASSETS)}_search",
+    )
+
+
+def find_thumbnail(cache_dir, asset):
+    for directory in thumbnail_dirs(cache_dir, asset):
+        found = cached_thumbnail(asset, directory)
+        if found:
+            return found
+    return None
+
+
+class _CollectionSignals(QObject):
+    """Delivers collection listings and covers from worker threads to the UI thread."""
+
+    listed = Signal(
+        str, object
+    )  # (request id, (collections, count, next url) or error text)
+    cover = Signal(str, str)  # (collection uuid, file path)
+
+
+_collection_pool = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="bk_collections"
+)
+
+
 class AssetGrid(QListWidget):
     drag_requested = Signal(object)
     bookmark_clicked = Signal(object)
+    asset_clicked = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -546,6 +774,8 @@ class AssetGrid(QListWidget):
     def bookmark_badge_at(self, position):
         """The item whose bookmark badge is under *position*, or None."""
         item = self.itemAt(position)
+        if item is not None and is_collection(item):
+            return None
         if item is not None and self.bookmark_badge_rect(item).contains(position):
             return item
         return None
@@ -590,9 +820,21 @@ class AssetGrid(QListWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        # press_item is cleared once a drag starts, so this is a plain click.
+        clicked = (
+            self.press_item
+            if event.button() == Qt.LeftButton
+            and self.press_item is not None
+            and self.itemAt(event.pos()) is self.press_item
+            else None
+        )
+        if clicked is not None and is_collection(clicked):
+            clicked = None  # collections open through itemClicked
         self.press_position = None
         self.press_item = None
         super().mouseReleaseEvent(event)
+        if clicked is not None:
+            self.asset_clicked.emit(clicked)
 
 
 # Same look as the Maya panel, so the DCC add-ons feel like one product.
@@ -913,6 +1155,12 @@ class Browser(QWidget):
         self.history = []
         self.history_index = -1
         self.navigating = False
+        # Collections tab: the collection whose assets are shown (None lists them).
+        self.open_collection = None
+        self.search_asset_type = "model"
+        self.collection_signals = _CollectionSignals(self)
+        self.collection_signals.listed.connect(self._collections_listed)
+        self.collection_signals.cover.connect(self._collection_cover)
         self.last_clipboard = ""
         self.hdri_jobs = []
         try:
@@ -1014,6 +1262,19 @@ class Browser(QWidget):
         self._update_account()
         QApplication.clipboard().dataChanged.connect(self._check_clipboard)
 
+        self.collection_header = QWidget()
+        collection_row = QHBoxLayout(self.collection_header)
+        collection_row.setContentsMargins(6, 4, 6, 4)
+        self.collection_back = QPushButton("\u25c0 Collections")
+        self.collection_back.setToolTip("Back to the list of collections")
+        self.collection_back.clicked.connect(lambda: self._set_collection(None))
+        collection_row.addWidget(self.collection_back)
+        self.collection_title = QLabel()
+        self.collection_title.setStyleSheet("color: #dedede; font-weight: bold;")
+        collection_row.addWidget(self.collection_title, 1)
+        self.collection_header.hide()
+        layout.addWidget(self.collection_header)
+
         self.grid = AssetGrid()
         self.grid.setItemDelegate(
             BookmarkBadgeDelegate(
@@ -1032,7 +1293,8 @@ class Browser(QWidget):
         self.grid.drag_requested.connect(self._drag_asset)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._show_details)
-        self.grid.itemDoubleClicked.connect(self._open_asset)
+        self.grid.asset_clicked.connect(self._spawn_asset)
+        self.grid.itemClicked.connect(self._item_clicked)
         self.load_timer = QTimer(self)
         self.load_timer.setSingleShot(True)
         self.load_timer.timeout.connect(self._check_scroll_threshold)
@@ -1184,16 +1446,11 @@ class Browser(QWidget):
     def _refresh_icons(self):
         for item in self.items.values():
             asset = item.data(Qt.UserRole)
-            directory = (
-                Path(self.prefs.cache_dir()) / f"{asset.get('assetType')}_search"
-            )
-            item.setIcon(
-                thumbnail_icon(
-                    asset,
-                    cached_thumbnail(asset, directory) or "",
-                    self.prefs.thumbnail_size,
-                )
-            )
+            if is_collection(item):
+                path = asset.get("cover") or ""
+            else:
+                path = find_thumbnail(self.prefs.cache_dir(), asset) or ""
+            item.setIcon(thumbnail_icon(asset, path, self.prefs.thumbnail_size))
 
     def _resize_grid(self):
         size = self.prefs.thumbnail_size
@@ -1243,6 +1500,7 @@ class Browser(QWidget):
         self._request(False)
 
     def _asset_type_changed(self):
+        self._close_collection()
         self.filters.set_asset_type(self.asset_type.currentData())
         self.category.blockSignals(True)
         self.category.setCurrentIndex(0)
@@ -1298,14 +1556,133 @@ class Browser(QWidget):
             self.items.clear()
             self.next_url = ""
             self._push_history()
+        asset_type = self.asset_type.currentData()
+        if asset_type == asset_collections.ASSET_TYPE:
+            if self.open_collection is None:
+                self.search_asset_type = asset_type
+                self._list_collections(append)
+                return
+            # An open collection: its assets of every type Houdini can place.
+            asset_type = COLLECTION_ASSETS
+            options["category"] = ""
+            options["filters"] = {
+                **options["filters"],
+                **asset_collections.search_filters(self.open_collection["id"]),
+            }
+        self.search_asset_type = asset_type
         self.client.search_requested.emit(
             self.request_id,
             self.query.text().strip(),
-            self.asset_type.currentData(),
+            asset_type,
             options,
             self.prefs.cache_dir(),
             self.next_url if append else "",
         )
+
+    # Collections -------------------------------------------------------------
+
+    def _list_collections(self, append):
+        """List collections on a worker thread: all of them, or the bookmarked ones."""
+        bookmarked = self.filters.bookmarked.isChecked()
+        if bookmarked and not self.account.logged_in:
+            self.loading = False
+            self.status.setText("Log in to see your bookmarked collections.")
+            return
+        if append:
+            url = asset_collections.page_url(self.next_url)
+        else:
+            url = asset_collections.list_url(
+                "bookmarked" if bookmarked else "all", self.query.text()
+            )
+        self.status.setText("Loading collections...")
+        request_id = self.request_id
+        api_key = client.api_key()
+        signals = self.collection_signals
+
+        def run():
+            try:
+                result = asset_collections.fetch_listing(url, api_key)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                result = str(exc)
+            try:
+                signals.listed.emit(request_id, result)
+            except RuntimeError:
+                pass  # the browser was closed meanwhile
+
+        _collection_pool.submit(run)
+
+    def _collections_listed(self, request_id, result):
+        if request_id != self.request_id:
+            return
+        self.loading = False
+        if isinstance(result, str):
+            self.auto_load = False
+            self.status.setText(f"Could not load collections: {result}")
+            self.more.setEnabled(bool(self.next_url))
+            return
+        collections, count, next_url = result
+        api_key = client.api_key()
+        for collection in collections:
+            name = collection["name"]
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, collection)
+            item.setToolTip(
+                asset_collections.tooltip(collection) + "\n\nClick to open."
+            )
+            item.setIcon(thumbnail_icon(collection, "", self.prefs.thumbnail_size))
+            self.grid.addItem(item)
+            self.items[collection["id"]] = item
+            _collection_pool.submit(self._fetch_cover, collection["id"], api_key)
+        self.next_url = next_url
+        self.more.setEnabled(bool(next_url))
+        self.status.setText(
+            f"{count} collections. Click one to see its assets."
+            if self.grid.count()
+            else "No collections found."
+        )
+        self._schedule_load_more()
+
+    def _fetch_cover(self, collection_id, api_key):
+        """Worker thread: download a collection cover."""
+        directory = Path(self.prefs.cache_dir()) / "collection_search"
+        try:
+            path = asset_collections.fetch_cover(
+                collection_id, str(directory), PLACEABLE_TYPES, api_key
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            LOG.debug("Collection cover failed for %s: %s", collection_id, exc)
+            return
+        if path:
+            try:
+                self.collection_signals.cover.emit(collection_id, path)
+            except RuntimeError:
+                pass
+
+    def _collection_cover(self, collection_id, path):
+        item = self.items.get(collection_id)
+        if item is not None and is_collection(item):
+            collection = item.data(Qt.UserRole)
+            item.setData(Qt.UserRole, {**collection, "cover": path})
+            item.setIcon(thumbnail_icon(collection, path, self.prefs.thumbnail_size))
+
+    def _item_clicked(self, item):
+        if is_collection(item):
+            self._set_collection(item.data(Qt.UserRole))
+
+    def _close_collection(self):
+        self.open_collection = None
+        self.collection_header.hide()
+
+    def _set_collection(self, collection):
+        """Show a collection's assets, or with None the list of collections."""
+        if collection is None:
+            self._close_collection()
+        else:
+            self.open_collection = collection
+            self.collection_title.setText(collection.get("name", ""))
+            self.collection_header.show()
+        self.query.clear()
+        self.search()
 
     def _results(self, request_id, result):
         if request_id != self.request_id:
@@ -1320,8 +1697,11 @@ class Browser(QWidget):
             self._error(request_id, "Blendkit returned an invalid next page.")
             return
         self.loading = False
-        asset_type = self.asset_type.currentData()
-        directory = Path(self.prefs.cache_dir()) / f"{asset_type}_search"
+        asset_type = self.search_asset_type
+        directory = (
+            Path(self.prefs.cache_dir())
+            / f"{client.search_cache_name(asset_type)}_search"
+        )
         for asset in result["results"]:
             if not isinstance(asset, dict):
                 continue
@@ -1343,9 +1723,16 @@ class Browser(QWidget):
                 self.items[str(asset_id)] = item
         self.next_url = next_url
         self.more.setEnabled(bool(self.next_url))
-        self.status.setText(
-            f"{result.get('count', self.grid.count())} results. Drag to place; right-click for details."
-        )
+        if self.open_collection is not None and not self.grid.count():
+            self.status.setText(
+                "This collection has no assets that can be used in Houdini."
+                if not self.query.text().strip()
+                else "No results in this collection."
+            )
+        else:
+            self.status.setText(
+                f"{result.get('count', self.grid.count())} results. Click to add at the origin, drag to place; right-click for details."
+            )
         self._schedule_load_more()
 
     def _thumbnail(self, asset_id, path):
@@ -1368,6 +1755,8 @@ class Browser(QWidget):
             self.more.setEnabled(bool(self.next_url))
 
     def _open_asset(self, item):
+        if is_collection(item):
+            return  # a single click already opened it
         asset = item.data(Qt.UserRole)
         asset_id = asset.get("assetBaseId") or asset.get("id")
         if not asset_id:
@@ -1432,19 +1821,55 @@ class Browser(QWidget):
             self.status.setText(f"Blendkit placement failed: {exc}")
             hou.ui.displayMessage(str(exc), severity=hou.severityType.Error)
 
+    def _spawn_asset(self, item):
+        """A plain click places the asset at the world origin, as in Blender."""
+        from . import placement
+        from .download import BlenderConfigurationError
+
+        asset = item.data(Qt.UserRole)
+        if asset.get("assetType") == "hdr":
+            self._place_asset(item, context=None)
+            return
+        if asset.get("assetType") == "material":
+            self.status.setText("Drag the material onto a model to assign it.")
+            return
+        try:
+            placement.place_at_origin(asset, status=self.status.setText)
+        except BlenderConfigurationError:
+            self._place_asset(item)  # shows the Blender setup prompt
+        except (OSError, ValueError, RuntimeError, hou.Error) as exc:
+            self.status.setText(f"Blendkit placement failed: {exc}")
+            hou.ui.displayMessage(str(exc), severity=hou.severityType.Error)
+
     def _drag_asset(self, item):
+        if is_collection(item):
+            return  # collections are opened, not placed
         self._place_asset(item, dragging=True, context=None)
+
+    def _collection_menu(self, item, position):
+        collection = item.data(Qt.UserRole)
+        menu = QMenu(self)
+        open_action = menu.addAction("Open Collection")
+        menu.setDefaultAction(open_action)
+        open_action.triggered.connect(lambda: self._set_collection(collection))
+        view = menu.addAction("View on Blendkit.com")
+        view.triggered.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl(asset_collections.page_on_website(collection["id"]))
+            )
+        )
+        menu.exec(self.grid.viewport().mapToGlobal(position))
 
     def _show_details(self, position):
         item = self.grid.itemAt(position)
         if item is None:
             return
+        if is_collection(item):
+            self._collection_menu(item, position)
+            return
         asset = item.data(Qt.UserRole)
-        directory = (
-            Path(self.prefs.cache_dir()) / f"{asset.get('assetType') or 'model'}_search"
-        )
         dialog = AssetDetailDialog(
-            asset, self, cached_thumbnail(asset, directory) or ""
+            asset, self, find_thumbnail(self.prefs.cache_dir(), asset) or ""
         )
         # Keep dialog actions independent of tiles deleted by subsequent searches.
         dialog.item = QListWidgetItem()
@@ -1504,6 +1929,10 @@ class Browser(QWidget):
             bookmark.triggered.connect(
                 lambda: self._set_bookmark(asset["id"], not bookmarked)
             )
+            if asset.get("assetBaseId"):
+                collect = menu.addAction("Add to Collection...")
+                spot = QRect(self.grid.viewport().mapToGlobal(position), QSize(1, 1))
+                collect.triggered.connect(lambda: open_collections(asset, self, spot))
             didnt_use = menu.addAction("I didn't use this...")
             didnt_use.triggered.connect(
                 lambda: show_didnt_use_menu(
@@ -1539,6 +1968,14 @@ class Browser(QWidget):
             self._set_bookmark(asset["id"], not marked)
 
     def _search_author(self, author_id):
+        if self.asset_type.currentData() == asset_collections.ASSET_TYPE:
+            # Author searches list assets, not collections.
+            self._close_collection()
+            self.asset_type.blockSignals(True)
+            self.asset_type.setCurrentIndex(self.asset_type.findData("model"))
+            self.asset_type.blockSignals(False)
+            self.filters.set_asset_type("model")
+            self._update_categories()
         self.query.setText(f"author_id:{author_id}")
         self.search()
 

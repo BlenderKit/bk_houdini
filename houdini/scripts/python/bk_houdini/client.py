@@ -1,5 +1,6 @@
 """Blendkit Client search and thumbnail tasks."""
 
+import atexit
 import json
 import logging
 import os
@@ -91,6 +92,11 @@ def launch_arguments(binary, port, options):
         str(os.getpid()),
     ]
     return arguments
+
+
+def search_cache_name(asset_type):
+    """Thumbnail cache name of a search; several types (a collection) share one."""
+    return "collection_assets" if "," in asset_type else asset_type
 
 
 def build_search_url(server, query, asset_type, free_first, next_url="", options=None):
@@ -323,7 +329,7 @@ class _Worker(QObject):
             parsed = urllib.parse.urlsplit(server)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise ValueError("Blendkit Client returned an invalid server URL.")
-            tempdir = Path(cache_dir) / f"{asset_type}_search"
+            tempdir = Path(cache_dir) / f"{search_cache_name(asset_type)}_search"
             tempdir.mkdir(parents=True, exist_ok=True)
             body = {
                 "PREFS": {
@@ -561,6 +567,8 @@ class ClientBridge(QObject):
         self.worker.login_url.connect(self.login_url)
         self.thread.start()
         parent.aboutToQuit.connect(self.shutdown)
+        # Houdini exits without aboutToQuit, only Python's exit handlers run.
+        atexit.register(self.shutdown)
 
     @Slot(object)
     def _store_settings(self, snapshot):
@@ -578,8 +586,12 @@ class ClientBridge(QObject):
         return bool(shared.get("usage_data_opt_out", False))
 
     def shutdown(self):
-        self.thread.quit()
-        self.thread.wait()
+        atexit.unregister(self.shutdown)
+        try:
+            self.thread.quit()
+            self.thread.wait(3000)
+        except RuntimeError:
+            pass  # Qt already deleted the thread
         self.worker.unsubscribe()
 
 

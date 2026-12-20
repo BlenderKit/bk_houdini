@@ -8,6 +8,10 @@ from pathlib import Path
 import hou
 from pxr import Sdf, Tf, Usd, UsdGeom, UsdShade
 
+from .mtlx_cleanup import clean_asset_materials
+from .usd_normals import add_vertex_normals
+from .usd_viewport import add_viewport_materials, is_too_large, viewport_material
+
 
 def _asset_metadata(path, asset):
     from .download import RESOLUTION_BY_PATH
@@ -46,6 +50,9 @@ def _reference_usd(path, parent=None, source_prim="", *, asset=None, input_node=
         raise FileNotFoundError(f"USD file not found: {usd_path}")
     if usd_path.suffix.lower() not in {".usd", ".usda", ".usdc"}:
         raise ValueError(f"Not a USD file: {usd_path}")
+    clean_asset_materials(usd_path)
+    add_vertex_normals(usd_path)
+    add_viewport_materials(usd_path)
     try:
         layer = Sdf.Layer.FindOrOpen(str(usd_path))
     except Tf.ErrorException as exc:
@@ -134,6 +141,45 @@ def _merge_asset_branch(parent, previous, branch):
         raise
 
 
+def _asset_branch_of(previous, prim_path):
+    """The asset-merge input whose referenced asset contains ``prim_path``.
+
+    Returns ``(merge, index)``, or None when the prim is not in a Blendkit
+    asset branch (for example the user's own geometry).
+    """
+    merge = previous
+    while merge is not None and not (
+        merge.type().name() == "merge"
+        and merge.userData("blendkit.role") == "asset_merge"
+    ):
+        merge = merge.input(0)
+    if merge is None:
+        return None
+    for connection in merge.inputConnections():
+        top = connection.inputNode()
+        while top.input(0) is not None:
+            top = top.input(0)
+        if top.type().name().split("::")[0] != "reference":
+            continue
+        root = top.parm("primpath1").eval()
+        if prim_path == root or prim_path.startswith(root + "/"):
+            return merge, connection.inputIndex()
+    return None
+
+
+def _insert_into_branch(merge, index, first, last):
+    """Wire ``first``..``last`` between an asset branch's end and the merge."""
+    end = merge.input(index)
+    upstream = end
+    while upstream is not None:  # make room above the merge
+        upstream.move(hou.Vector2(0, 2))
+        upstream = upstream.input(0)
+    first.setPosition(end.position() - hou.Vector2(0, 1))
+    last.setPosition(end.position() - hou.Vector2(0, 2))
+    merge.setInput(index, last)
+    return end
+
+
 def import_usd(path: str, parent=None, source_prim="", *, asset=None) -> hou.LopNode:
     """Import an independent USD reference into the shared Solaris asset merge."""
     stage = parent if parent is not None else hou.node("/stage")
@@ -209,6 +255,8 @@ def place_obj_usd(
         raise FileNotFoundError(f"USD file not found: {usd_path}")
     if usd_path.suffix.lower() not in {".usd", ".usda", ".usdc"}:
         raise ValueError(f"Not a USD file: {usd_path}")
+    clean_asset_materials(usd_path)
+    add_vertex_normals(usd_path)
     try:
         source = Usd.Stage.Open(str(usd_path))
     except Tf.ErrorException as exc:
@@ -268,6 +316,23 @@ def place_obj_usd(
         raise
 
 
+def _assign_viewport_material(reference, assign, path, source_prim):
+    """Also assign the copy of the material that the viewport shows on large meshes."""
+    copy = viewport_material(path, source_prim)
+    root = assign.parm("matspecpath1").eval()
+    if copy:
+        root += "_viewport"
+        reference.parm("num_files").set(2)
+        reference.parm("primpath2").set(root)
+        reference.parm("filepath2").set(reference.parm("filepath1").eval())
+        reference.parm("filerefprim2").set("")
+        reference.parm("filerefprimpath2").set(copy)
+    assign.parm("nummaterials").set(2)
+    assign.parm("primpattern2").set(assign.parm("primpattern1").eval())
+    assign.parm("matspecpath2").set(root)
+    assign.parm("bindpurpose2").set("preview")
+
+
 def place_usd(
     path,
     parent,
@@ -293,14 +358,22 @@ def place_usd(
         source_prim = str(materials[0].GetPath())
 
     previous = parent.displayNode()
+    # A material for a Blendkit asset joins that asset's branch before the
+    # merge; other targets get it after the current display node.
+    branch = _asset_branch_of(previous, material_target) if material_target else None
+    if branch is not None:
+        material_input = branch[0].input(branch[1])
+    else:
+        material_input = previous
     created = []
+    rewired = None
     try:
         node = _reference_usd(
             path,
             parent=parent,
             source_prim=source_prim,
             asset=asset,
-            input_node=previous if material_target else None,
+            input_node=material_input if material_target else None,
         )
         created.append(node)
         root = node.parm("primpath1").eval()
@@ -315,6 +388,8 @@ def place_usd(
             result.setInput(0, node)
             result.parm("primpattern1").set(material_target)
             result.parm("matspecpath1").set(root)
+            if is_too_large(target_stage.GetPrimAtPath(material_target)):
+                _assign_viewport_material(node, result, path, source_prim)
         else:
             transform = _usd_basis_transform(
                 source,
@@ -332,14 +407,26 @@ def place_usd(
         result.stage()
         if result.errors():
             raise RuntimeError("\n".join(result.errors()))
-        result.moveToGoodPosition()
-        if material_target:
+        if material_target and branch is not None:
+            merge, index = branch
+            rewired = _insert_into_branch(merge, index, node, result)
+            output = previous
+            output.stage()
+            if output.errors():
+                raise RuntimeError("\n".join(output.errors()))
+            output.setDisplayFlag(True)
+            result.setCurrent(True, clear_all_selected=True)
+        elif material_target:
+            result.moveToGoodPosition()
             result.setDisplayFlag(True)
             result.setCurrent(True, clear_all_selected=True)
         else:
+            result.moveToGoodPosition()
             _merge_asset_branch(parent, previous, result)
         return result
     except Exception:
+        if rewired is not None:
+            branch[0].setInput(branch[1], rewired)
         for node in reversed(created):
             node.destroy()
         if previous is not None:

@@ -1046,3 +1046,77 @@ def cancel():
     if _active:
         _active.message("Cancelled.")
         _active.close()
+
+
+_origin_jobs = set()
+
+
+class OriginPlacement(QObject):
+    """Download an asset and place it at the world origin (a plain click)."""
+
+    def __init__(self, asset, parent_node, status=None):
+        super().__init__(hou.qt.mainWindow())
+        self.asset = asset
+        self.parent_node = parent_node
+        self.is_solaris = parent_node.childTypeCategory() == hou.lopNodeTypeCategory()
+        self.status = status or (lambda text: hou.ui.setStatusMessage(text))
+        prefs = settings.load()
+        self.job = AssetDownload(
+            asset, prefs, self, blender_exe=resolve_blender_executable(prefs)
+        )
+        self.job.progress.connect(lambda text: self.status(f"Blendkit: {text}"))
+        self.job.finished.connect(self._finished)
+        self.job.failed.connect(self._failed)
+
+    def start(self):
+        _origin_jobs.add(self)
+        self.job.start()
+
+    def _done(self):
+        _origin_jobs.discard(self)
+        self.deleteLater()
+
+    def _finished(self, path):
+        try:
+            with hou.undos.group("Place Blendkit asset"):
+                place = place_usd if self.is_solaris else place_obj_usd
+                place(
+                    path, self.parent_node, (0, 0, 0), (0, 1, 0), 0.0, asset=self.asset
+                )
+            self.status(
+                f"Blendkit: {self.asset.get('name', 'Asset')} added at the origin."
+            )
+        except (OSError, ValueError, RuntimeError, hou.Error) as exc:
+            self._failed(str(exc))
+            return
+        self._done()
+
+    def _failed(self, message):
+        self.status(f"Blendkit placement failed: {message}")
+        hou.ui.displayMessage(
+            f"Blendkit placement failed: {message}", severity=hou.severityType.Error
+        )
+        self._done()
+
+
+def origin_network():
+    """The Solaris or Objects network the scene viewer shows, else /stage."""
+    viewer = hou.ui.curDesktop().paneTabOfType(hou.paneTabType.SceneViewer)
+    parent = viewer.pwd() if viewer else None
+    categories = (hou.lopNodeTypeCategory(), hou.objNodeTypeCategory())
+    if parent is None or parent.childTypeCategory() not in categories:
+        parent = hou.node("/stage")
+    if parent is None:
+        raise RuntimeError("The /stage Solaris network is not available.")
+    return parent
+
+
+def place_at_origin(asset, *, status=None):
+    """Download a model or scene and place it at the world origin."""
+    if asset.get("canDownload", True) == 0:
+        raise ValueError(locked_message())
+    if asset.get("assetType") not in {"model", "scene"}:
+        raise ValueError("Only models and scenes can be added at the origin.")
+    job = OriginPlacement(asset, origin_network(), status)
+    job.start()
+    return job

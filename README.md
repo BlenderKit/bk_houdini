@@ -23,6 +23,9 @@ The Blendkit menu opens a dockable browser with model, material, scene and HDRI
 search, categories, thumbnails, price, lock and bookmark badges, and settings.
 Search and thumbnails use the shared Blendkit Client. Double-click an asset
 to open its Blendkit page. More results load as the browser fills and scrolls.
+The **Collections** tab lists asset collections (all, or bookmarked with the
+Bookmarked filter); click one to browse and place its models, materials, scenes
+and HDRIs, and use **◀ Collections** to go back.
 Right-click a browser thumbnail to open a non-modal asset detail view, as in Maya:
 thumbnail, author, description, tags, price, license, downloads and average rating.
 Author search and the asset website are available directly; **Actions...** retains
@@ -218,6 +221,12 @@ several materials keeps each one on its own faces (one USD `GeomSubset` per
 material). Cached conversions made by an older exporter (no or an older
 `<stem>.export.json` stamp) are converted again instead of reused.
 
+The Houdini 22 viewport does not draw a mesh with more than 65,536 points when it
+has a MaterialX material. Such meshes get an extra `<material>_viewport` material
+bound for the `preview` purpose, with only the UsdPreviewSurface; Karma still uses
+the MaterialX one. Procedural materials look plain grey there. To change the
+material of such a mesh by hand, assign it for the `preview` purpose too.
+
 Imported nodes and their `/Blendkit` USD roots use the asset's name (sanitized
 for Houdini/USD, with unique suffixes on repeated imports). Placement and
 material-assignment nodes carry the same asset name plus their role. Each
@@ -340,7 +349,7 @@ and run only under hython. To run the same synthetic suite locally (Python 3.13,
 after `pdm run python dev.py vendor`):
 
 ```powershell
-python -m pip install "PySide6==6.8.3" "usd-core==26.5"
+python -m pip install "PySide6==6.8.3" "usd-core==26.5" "numpy==2.5.2"
 $env:PYTHONPATH = "houdini/scripts/python"; $env:QT_QPA_PLATFORM = "offscreen"
 python -m unittest discover -s tests -p test_houdini.py
 ```

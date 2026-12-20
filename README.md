@@ -349,7 +349,7 @@ and run only under hython. To run the same synthetic suite locally (Python 3.13,
 after `pdm run python dev.py vendor`):
 
 ```powershell
-python -m pip install "PySide6==6.8.3" "usd-core==26.5"
+python -m pip install "PySide6==6.8.3" "usd-core==26.5" "numpy==2.5.2"
 $env:PYTHONPATH = "houdini/scripts/python"; $env:QT_QPA_PLATFORM = "offscreen"
 python -m unittest discover -s tests -p test_houdini.py
 ```

@@ -695,6 +695,7 @@ class ViewportMaterialTests(unittest.TestCase):
         self.assertIsNone(self.viewport.add_viewport_materials(wrapper))
         self.assertEqual(wrapper.read_bytes(), before)
 
+    @needs_houdini
     def test_material_assigned_to_a_large_mesh_is_shown(self):
         from bk_houdini.import_usd import place_usd
 

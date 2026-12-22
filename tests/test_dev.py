@@ -268,6 +268,15 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid stable release version"):
             dev.compute_version("stable", "0.1.2612050221-alpha")
 
+    def test_release_raises_minor_of_last_stable(self):
+        tags = "v0.2.2612221823\nv0.10.2612221823\nv0.11.2612221900-alpha\nv0.9\n"
+        with patch(
+            "dev.subprocess.run", return_value=CompletedProcess([], 0, stdout=tags)
+        ):
+            self.assertEqual(dev.compute_version("stable"), "0.11.2612050220")
+            self.assertEqual(dev.compute_version("alpha"), "0.11.2612050220-alpha")
+            self.assertEqual(dev.next_release_base("1.0"), "1.0")
+
     def test_client_pin_matches_submodule(self):
         root = Path(__file__).resolve().parents[1]
         version = (root / "bk_client" / "client" / "VERSION").read_text(

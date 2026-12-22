@@ -320,6 +320,28 @@ def _client_bundle_contents(bundle):
     return version, members
 
 
+def next_release_base(base):
+    """Return X.Y of the upcoming release: a minor after the newest stable tag.
+
+    Returns base if that is higher. Needs the git tags, a shallow clone has none.
+    """
+    tags = subprocess.run(
+        ["git", "tag", "--list", "v*"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    released = [
+        (int(major), int(minor))
+        for major, minor in re.findall(r"^v(\d+)\.(\d+)\.\d{10}$", tags, re.MULTILINE)
+    ]
+    major, minor = max(released, default=(0, -1))
+    base_major, base_minor = map(int, base.split("."))
+    major, minor = max((major, minor + 1), (base_major, base_minor))
+    return f"{major}.{minor}"
+
+
 def compute_version(channel, explicit=None):
     if channel not in {"alpha", "stable"}:
         raise ValueError(f"Invalid release channel: {channel}")
@@ -334,7 +356,8 @@ def compute_version(channel, explicit=None):
     if match is None:
         raise ValueError(f"Invalid project version: {version}")
     stamp = datetime.now(UTC).strftime("%y%m%d%H%M")
-    return f"{match[1]}.{stamp}" + ("-alpha" if channel == "alpha" else "")
+    base = next_release_base(match[1])
+    return f"{base}.{stamp}" + ("-alpha" if channel == "alpha" else "")
 
 
 def _github_json(path):

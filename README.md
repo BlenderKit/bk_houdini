@@ -304,8 +304,9 @@ the locally built Client for the build host only, not Blender conversion tools.
 
 As in Maya, every merge/push to `main` publishes a versioned **alpha prerelease**.
 Manually running the **Release** workflow from `main` publishes a **stable release**.
-Versions use the project's major/minor version plus a UTC `YYMMDDHHmm` timestamp,
-with `-alpha` on prereleases. The archive embeds its version, channel, build time
+Each stable release raises the minor version of the last stable tag, and alphas carry
+the number of the upcoming release with `-alpha`. The patch is a UTC `YYMMDDHHmm`
+timestamp. To start a new major version, set it in `pyproject.toml`. The archive embeds its version, channel, build time
 and Git commit; `bk_houdini.__version__` reports the installed version.
 Queued builds wait for an unused UTC minute if that version's tag already exists,
 so rapid merges do not overwrite an earlier release.

@@ -18,6 +18,9 @@ from pathlib import Path
 
 from qtpy.QtCore import QObject, QThread, QTimer, Signal, Slot
 
+# Minor series (vX.Y) of the Client this plugin targets. Releases bundle its newest
+# published patch version, see download_client_release in dev.py.
+CLIENT_VERSION = "v1.14"
 CLIENT_PORTS = (62485, 65425, 55428, 49452, 35452, 25152, 5152, 1234)
 DEV_VERSION = "1.0.0"
 ROOT = Path(__file__).resolve().parents[3]

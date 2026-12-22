@@ -311,9 +311,10 @@ Queued builds wait for an unused UTC minute if that version's tag already exists
 so rapid merges do not overwrite an earlier release.
 
 Release archives bundle QtPy, Proxor and all platform Client binaries/tools from
-the published signed `BlenderKit/bk_client` release, following the submodule's
-major/minor series. They never ship locally built Client binaries or local Client
-settings. Each release includes `SHA256SUMS.txt` and installation instructions.
+the newest published signed `BlenderKit/bk_client` release of the series pinned by
+`CLIENT_VERSION` in `bk_houdini/client.py`. They never ship locally built Client
+binaries or local Client settings. Each release includes `SHA256SUMS.txt` and
+installation instructions.
 Houdini 22+ and Blender 5+ must be installed separately.
 
 To build locally after project setup:

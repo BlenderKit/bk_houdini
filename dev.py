@@ -25,6 +25,7 @@ PROXOR_SOURCE = PROXOR_DIR / "src"
 LIB_DIR = ROOT / "houdini" / "scripts" / "python" / "bk_houdini" / "lib"
 CLIENT_DIR = ROOT / "houdini" / "client"
 CLIENT_SOURCE = ROOT / "bk_client" / "client"
+CLIENT_MODULE = PROXOR_DIR.parent / "client.py"
 CLIENT_RELEASE_REPO = "BlenderKit/bk_client"
 CLIENT_RELEASE_ASSET = "bk_client.zip"
 CLIENT_BINARIES = (
@@ -351,12 +352,18 @@ def _github_json(path):
         return json.load(response)
 
 
-def download_client_release(destination):
-    pin = (CLIENT_SOURCE / "VERSION").read_text(encoding="utf-8").strip()
-    match = re.fullmatch(r"(\d+\.\d+)\.\d+", pin)
+def read_client_version_pin() -> str:
+    """Read the pinned Client series (vX.Y) without importing the Houdini package."""
+    source = CLIENT_MODULE.read_text(encoding="utf-8")
+    match = re.search(r'^CLIENT_VERSION = "(v\d+\.\d+)"$', source, re.MULTILINE)
     if match is None:
-        raise ValueError(f"Invalid Client version: {pin}")
-    pattern = re.compile(rf"^v{re.escape(match[1])}\.(\d+)$")
+        raise ValueError(f"Missing or invalid CLIENT_VERSION in {CLIENT_MODULE}")
+    return match[1]
+
+
+def download_client_release(destination):
+    pin = read_client_version_pin()
+    pattern = re.compile(rf"^{re.escape(pin)}\.(\d+)$")
     releases = _github_json("releases?per_page=100")
     candidates = [
         (int(found[1]), release)
@@ -366,7 +373,7 @@ def download_client_release(destination):
         and (found := pattern.fullmatch(release.get("tag_name", "")))
     ]
     if not candidates:
-        raise RuntimeError(f"No published Client release found for {match[1]}.*")
+        raise RuntimeError(f"No published Client release found for {pin}.*")
     published = max(candidates, key=lambda candidate: candidate[0])[1]
     asset = next(
         (

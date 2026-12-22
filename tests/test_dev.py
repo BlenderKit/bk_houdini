@@ -268,7 +268,26 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid stable release version"):
             dev.compute_version("stable", "0.1.2612050221-alpha")
 
-    def test_release_download_uses_latest_stable_minor_and_checks_integrity(self):
+    def test_client_pin_matches_submodule(self):
+        root = Path(__file__).resolve().parents[1]
+        version = (root / "bk_client" / "client" / "VERSION").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            dev.read_client_version_pin(), "v" + version.strip().rpartition(".")[0]
+        )
+
+    def test_invalid_client_pin_is_rejected(self):
+        module = self.root / "client.py"
+        module.write_text('CLIENT_VERSION = "latest"\n', encoding="utf-8")
+        with (
+            patch("dev.CLIENT_MODULE", module),
+            self.assertRaisesRegex(ValueError, "CLIENT_VERSION"),
+        ):
+            dev.read_client_version_pin()
+
+    @patch("dev.read_client_version_pin", return_value="v1.13")
+    def test_release_download_uses_latest_stable_minor_and_checks_integrity(self, _pin):
         payload = self.bundle.read_bytes()
         asset = {
             "name": "bk_client.zip",

@@ -8,6 +8,7 @@ import platform
 import re
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -17,6 +18,9 @@ from pathlib import Path
 
 from qtpy.QtCore import QObject, QThread, QTimer, Signal, Slot
 
+# Minor series (vX.Y) of the Client this plugin targets. Releases bundle its newest
+# published patch version, see download_client_release in dev.py.
+CLIENT_VERSION = "v1.14"
 CLIENT_PORTS = (62485, 65425, 55428, 49452, 35452, 25152, 5152, 1234)
 DEV_VERSION = "1.0.0"
 ROOT = Path(__file__).resolve().parents[3]
@@ -170,16 +174,57 @@ def build_search_url(server, query, asset_type, free_first, next_url="", options
     )
 
 
+TOKEN_HEADER = "Blendkit-Client-Token"
+
+
+def token_paths(port):
+    """Files in which the Client on *port* may store its token, in the order to try.
+
+    Mirrors ``tokenFilePaths`` in bk_client/client/access_token.go.
+    """
+    if sys.platform == "win32":
+        data_dir = os.environ.get("LOCALAPPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Local"
+        )
+        temp_dir = os.environ.get("TEMP")
+    else:
+        data_dir = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "share"
+        )
+        temp_dir = os.environ.get(
+            "TMPDIR" if sys.platform == "darwin" else "XDG_RUNTIME_DIR"
+        )
+    return [
+        os.path.join(d, "blendkit_client", "tokens", str(port))
+        for d in (data_dir, temp_dir)
+        if d
+    ]
+
+
+def token_headers(port):
+    """Header with which the Client on *port* accepts requests.
+
+    The token changes when the Client restarts, so it is read for each request.
+    """
+    for path in token_paths(port):
+        try:
+            with open(path, encoding="utf-8") as file:
+                return {TOKEN_HEADER: file.read()}
+        except OSError:
+            continue
+    return {}
+
+
 def _request(port, api_version, path, body=None, timeout=5):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", **token_headers(port)}
     if data is not None:
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}/{api_version}{path}",
         data=data,
         headers=headers,
-        method="GET" if path in ("/report", "/settings/get") else "POST",
+        method="GET" if path == "/settings/get" else "POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

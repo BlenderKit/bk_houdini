@@ -2051,6 +2051,34 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(request.call_args.args[2], "/assets/cancel_download")
         self.assertEqual(request.call_args.args[3]["task_id"], "download")
 
+    def test_requests_carry_token_of_the_client(self):
+        from bk_houdini import client
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(
+                client.urllib.request,
+                "urlopen",
+                side_effect=lambda *_, **__: io.BytesIO(b"[]"),
+            ) as urlopen,
+            patch.object(
+                client,
+                "token_paths",
+                side_effect=lambda port: [
+                    str(Path(directory, f"{name}{port}")) for name in "ab"
+                ],
+            ),
+        ):
+            for name, token in ((None, None), ("b", "fallback"), ("a", "new")):
+                if name:
+                    Path(directory, f"{name}1234").write_text(token, encoding="utf-8")
+                client._request(1234, "v1.14", "/report", {})
+                request = urlopen.call_args.args[0]
+                self.assertEqual(request.method, "POST")
+                self.assertEqual(
+                    request.get_header(client.TOKEN_HEADER.capitalize()), token
+                )
+
     def test_client_preserves_server_error_details(self):
         from bk_houdini import client
 

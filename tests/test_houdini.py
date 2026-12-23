@@ -605,6 +605,11 @@ class ViewportMaterialTests(unittest.TestCase):
         for context, shader_id in shaders.items():
             shader = UsdShade.Shader.Define(stage, f"{path}/{context or 'preview'}")
             shader.CreateIdAttr(shader_id)
+            if shader_id == "UsdPreviewSurface":
+                height = UsdShade.Shader.Define(stage, f"{path}/height")
+                shader.CreateInput(
+                    "displacement", Sdf.ValueTypeNames.Float
+                ).ConnectToSource(height.ConnectableAPI(), "r")
             material.CreateSurfaceOutput(context).ConnectToSource(
                 shader.ConnectableAPI(), "surface"
             )
@@ -683,6 +688,11 @@ class ViewportMaterialTests(unittest.TestCase):
             self.assertFalse(shown.GetSurfaceOutput("mtlx").HasConnectedSource())
             source = shown.ComputeSurfaceSource()[0]
             self.assertEqual(source.GetIdAttr().Get(), "UsdPreviewSurface")
+            displacement = source.GetInput("displacement")
+            self.assertFalse(displacement.HasConnectedSource())
+            self.assertEqual(displacement.Get(), 0)
+            original = rendered.ComputeSurfaceSource()[0].GetInput("displacement")
+            self.assertTrue(original.HasConnectedSource())
         for path in ("small", "other"):
             shown, rendered = self._bound(stage.GetPrimAtPath(root + path))
             self.assertEqual(shown.GetPath(), rendered.GetPath())
@@ -3959,6 +3969,47 @@ class BlenderParityTests(unittest.TestCase):
             )
         finally:
             envlight.destroy()
+
+    @needs_houdini
+    def test_overbright_hdris_are_lowered_for_the_viewport(self):
+        import numpy as np
+        import OpenImageIO as oiio
+        from bk_houdini import hdri, scene_assets
+
+        def write(name, brightest):
+            pixels = np.full((4, 8, 3), 0.5, dtype=np.float32)
+            pixels[1, 2] = brightest
+            image = oiio.ImageBuf(oiio.ImageSpec(8, 4, 3, oiio.HALF))
+            image.set_pixels(image.roi, pixels)
+            path = self.root / name
+            self.assertTrue(image.write(str(path)), image.geterror())
+            return path
+
+        normal, sunny = write("normal.exr", 50_000), write("sunny.exr", np.inf)
+        self.assertEqual(hdri.viewport_image(str(normal)), str(normal))
+        lowered = hdri.viewport_image(str(sunny))
+        self.assertEqual(lowered, str(self.root / "sunny.viewport.exr"))
+        pixels = oiio.ImageBuf(lowered).get_pixels(oiio.FLOAT)
+        self.assertLessEqual(pixels.max(), hdri.MAX_RADIANCE)
+        self.assertGreater(pixels.max(), 59_000)
+        self.assertEqual(pixels[0, 0, 0], 0.5)
+
+        asset = {"assetType": "hdr", "id": "v", "assetBaseId": "b", "name": "Sun"}
+        parent = hou.node("/stage").createNode("subnet")
+        try:
+            dome = hdri.import_solaris(str(sunny), parent, asset=asset)
+            self.assertEqual(
+                Path(hdri.dome_texture_parm(dome).eval()), Path(lowered).resolve()
+            )
+            source = str(sunny.resolve())
+            self.assertEqual(dome.userData("blendkit.source_usd"), source)
+            other = write("other.exr", np.inf)
+            scene_assets.replace_source(source, other, "4096")
+            self.assertEqual(
+                Path(hdri.dome_texture_parm(dome).eval()).name, "other.viewport.exr"
+            )
+        finally:
+            parent.destroy()
 
     @needs_houdini
     def test_usage_reports_and_resolution_swap(self):

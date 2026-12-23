@@ -172,6 +172,8 @@ def file_parms(node):
 
 def replace_source(old_path, new_path, resolution):
     """Point every node that uses ``old_path`` at ``new_path``; returns their count."""
+    from .hdri import viewport_image
+
     old = str(Path(old_path).resolve())
     new = str(Path(new_path).resolve())
     changed = 0
@@ -184,8 +186,9 @@ def replace_source(old_path, new_path, resolution):
                 and node.type().category() != hou.lopNodeTypeCategory()
             ):
                 continue  # Basic OBJ materials are translated copies, not references.
+            is_light = node.userData("blendkit.asset_type") == "hdr"
             for name in file_parms(node):
-                node.parm(name).set(new)
+                node.parm(name).set(viewport_image(new) if is_light else new)
             node.setUserData("blendkit.source_usd", new)
             node.setUserData("blendkit.resolution", resolution)
             changed += 1

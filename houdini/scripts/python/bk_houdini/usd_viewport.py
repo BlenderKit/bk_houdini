@@ -5,7 +5,8 @@ draw a mesh that has more than 65,536 points, and does not texture one with more
 face corners than that when its UVs are stored per corner. UsdPreviewSurface
 materials and Karma are fine. Such meshes get a second material binding for the
 ``preview`` purpose, which the viewport uses: a copy of their material without
-the MaterialX outputs. Karma keeps using the ``full`` material.
+the MaterialX outputs and displacement, which the viewport exaggerates there.
+Karma keeps using the ``full`` material.
 """
 
 import logging
@@ -67,6 +68,11 @@ def _viewport_copy(stage, material):
     copy.GetPrim().GetInherits().AddInherit(material.GetPath())
     for name in materialx:
         copy.GetPrim().GetAttribute(name).SetConnections([])
+    source, _, _ = copy.ComputeSurfaceSource()
+    displacement = source.GetInput("displacement") if source else None
+    if displacement:
+        displacement.GetAttr().SetConnections([])
+        displacement.Set(0.0)
     return copy
 
 

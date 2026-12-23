@@ -5,6 +5,9 @@ where a new HDRI replaces the world texture, a new HDRI replaces the image of
 the Blendkit light already in the network instead of adding a second one.
 """
 
+import logging
+from pathlib import Path
+
 import hou
 from pxr import Tf
 from qtpy.QtCore import QObject
@@ -15,7 +18,47 @@ from .import_usd import _asset_metadata, _label_asset_node, _merge_asset_branch
 
 DOME_TEXTURE_PARM = "xn__inputstexturefile_r3ah"
 DOME_TEXTURE_CONTROL = "xn__inputstexturefile_control_shbh"
+# Half-float images top out at 65,504. The viewport overflows near that and lights
+# the scene green and black, so brighter pixels (often infinite) are lowered.
+MAX_RADIANCE = 60_000.0
+VIEWPORT_SUFFIX = ".viewport.exr"
+LOG = logging.getLogger(__name__)
 _jobs = set()
+
+
+def viewport_image(path):
+    """Path of an image the viewport can light with: *path*, or a lowered copy of it.
+
+    Only images with pixels above ``MAX_RADIANCE`` get a copy, saved next to them.
+    """
+    source = Path(path)
+    if source.suffix.lower() not in {".exr", ".hdr", ".hdri"}:
+        return str(path)
+    copy = source.with_name(source.stem + VIEWPORT_SUFFIX)
+    try:
+        if copy.is_file() and copy.stat().st_mtime >= source.stat().st_mtime:
+            return str(copy)
+        import numpy as np
+        import OpenImageIO as oiio
+
+        image = oiio.ImageBuf(str(source))
+        pixels = image.get_pixels(oiio.FLOAT)
+        if image.has_error or pixels is None:
+            raise RuntimeError(image.geterror())
+        if not (pixels > MAX_RADIANCE).any() and np.isfinite(pixels).all():
+            return str(path)
+        pixels = np.nan_to_num(pixels, nan=0.0, posinf=MAX_RADIANCE, neginf=0.0)
+        spec = oiio.ImageSpec(image.spec())
+        # The lossy compressions can round the brightest pixels up again.
+        spec.attribute("compression", "zip")
+        lowered = oiio.ImageBuf(spec)
+        lowered.set_pixels(spec.roi, np.minimum(pixels, MAX_RADIANCE))
+        if not lowered.write(str(copy)):
+            raise RuntimeError(lowered.geterror())
+    except (ImportError, OSError, RuntimeError) as exc:
+        LOG.warning("Could not check the brightness of %s: %s", path, exc)
+        return str(path)
+    return str(copy)
 
 
 def dome_texture_parm(node):
@@ -59,7 +102,7 @@ def import_solaris(path, parent=None, *, asset=None):
     metadata = _asset_metadata(path, asset)
     existing = _existing_light(parent, "domelight")
     if existing is not None:
-        _set_dome_texture(existing, metadata["blendkit.source_usd"])
+        _set_dome_texture(existing, viewport_image(metadata["blendkit.source_usd"]))
         _label_asset_node(existing, metadata)
         existing.setCurrent(True, clear_all_selected=True)
         return existing
@@ -68,7 +111,7 @@ def import_solaris(path, parent=None, *, asset=None):
     node = parent.createNode("domelight", name)
     try:
         node.parm("primpath").set(f"/lights/{node.name()}")
-        _set_dome_texture(node, metadata["blendkit.source_usd"])
+        _set_dome_texture(node, viewport_image(metadata["blendkit.source_usd"]))
         _label_asset_node(node, metadata)
         node.stage()
         if node.errors():
@@ -93,7 +136,7 @@ def import_obj(path, parent=None, *, asset=None):
         name = Tf.MakeValidIdentifier("blendkit_" + metadata["blendkit.asset_name"])
         node = parent.createNode("envlight", name)
     try:
-        node.parm("env_map").set(metadata["blendkit.source_usd"])
+        node.parm("env_map").set(viewport_image(metadata["blendkit.source_usd"]))
         _label_asset_node(node, metadata)
         if created:
             node.moveToGoodPosition()

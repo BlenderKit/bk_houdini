@@ -24,6 +24,7 @@ RESOLUTIONS = {
     "8192": "resolution_8K",
     "ORIGINAL": "ORIGINAL",
 }
+ASSET_TYPES = ("model", "scene", "material", "hdr")
 HDR_EXTENSIONS = {".exr", ".hdr", ".hdri", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 # Resolution label of every file this session downloaded or converted, by path.
 RESOLUTION_BY_PATH = {}
@@ -207,7 +208,13 @@ class AssetDownload(QObject):
 
     def start(self):
         self.active = True
-        if self.asset.get("assetType") != "hdr":
+        if self.asset.get("assetType") not in ASSET_TYPES:
+            self._error(
+                self.request_id,
+                "The asset has an unknown type. Import it again from the asset bar.",
+            )
+            return
+        if self.asset["assetType"] != "hdr":
             try:
                 self.blender_exe = (
                     validate_blender_executable(self.blender_exe)

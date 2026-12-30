@@ -2352,6 +2352,14 @@ class PlacementTests(unittest.TestCase):
             self.assertFalse(job.active)
             self.assertEqual(len(failures), 1)
             self.assertIn("Settings > Files", failures[0])
+            for kind in (None, "other/type"):
+                job = download.AssetDownload(
+                    {"assetType": kind}, settings.Preferences()
+                )
+                job.failed.connect(failures.append)
+                job.start()
+                self.assertFalse(job.active)
+                self.assertIn("unknown type", failures[-1])
             bridge.operation_requested.emit.assert_not_called()
 
     @needs_houdini

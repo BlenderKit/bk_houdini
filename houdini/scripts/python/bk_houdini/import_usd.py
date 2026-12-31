@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 import hou
-from pxr import Sdf, Tf, Usd, UsdGeom, UsdShade
+from pxr import Sdf, Tf, Usd, UsdGeom, UsdLux, UsdShade
 
 from .mtlx_cleanup import clean_asset_materials
 from .usd_normals import add_vertex_normals
@@ -41,6 +41,37 @@ def _label_asset_node(node, metadata):
             node.setUserData(key, value)
     node.setComment(metadata["blendkit.asset_name"])
     node.setGenericFlag(hou.nodeFlag.DisplayComment, True)
+
+
+def _notify_of_lights(node, root, asset):
+    """Tell the user when a model brought lights into the stage.
+
+    The Solaris viewport drops its default light once a stage has any light, so
+    one weak lamp in a model leaves everything black. The lights are kept: the
+    node's comment and a message box only explain what happened. The box waits
+    until the import is finished, as it blocks (the status bar is easily missed).
+    """
+    if (asset or {}).get("assetType") == "scene":
+        return
+    prim = node.stage().GetPrimAtPath(root)
+    count = sum(p.HasAPI(UsdLux.LightAPI) for p in Usd.PrimRange(prim)) if prim else 0
+    if not count:
+        return
+    name = node.userData("blendkit.asset_name")
+    lights = "1 light" if count == 1 else f"{count} lights"
+    node.setComment(f"{node.comment()}\nContains {lights}")
+    if hou.isUIAvailable():
+        text = (
+            f"{name} contains {lights}.\n\nSolaris turns off its default light when "
+            "a scene has lights. If the scene looks too dark, add a light."
+        )
+        hou.ui.postEventCallback(
+            lambda: hou.ui.displayMessage(
+                text,
+                severity=hou.severityType.Warning,
+                title="BlendKit - Model With Lights",
+            )
+        )
 
 
 def _reference_usd(path, parent=None, source_prim="", *, asset=None, input_node=None):
@@ -189,6 +220,7 @@ def import_usd(path: str, parent=None, source_prim="", *, asset=None) -> hou.Lop
     node = _reference_usd(path, stage, source_prim, asset=asset)
     try:
         _merge_asset_branch(stage, previous, node)
+        _notify_of_lights(node, node.parm("primpath1").eval(), asset)
         return node
     except Exception:
         node.destroy()
@@ -423,6 +455,7 @@ def place_usd(
         else:
             result.moveToGoodPosition()
             _merge_asset_branch(parent, previous, result)
+            _notify_of_lights(result, root, asset)
         return result
     except Exception:
         if rewired is not None:

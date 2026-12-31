@@ -139,6 +139,44 @@ class ImportUsdTests(unittest.TestCase):
                 parent.destroy()
 
     @needs_houdini
+    def test_model_with_lights_is_reported_and_keeps_them(self):
+        from bk_houdini.import_usd import place_usd
+        from pxr import UsdLux
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "lamp.usda")
+            source = Usd.Stage.CreateNew(path)
+            source.SetDefaultPrim(UsdGeom.Xform.Define(source, "/Asset").GetPrim())
+            UsdLux.RectLight.Define(source, "/Asset/Area")
+            source.GetRootLayer().Save()
+            parent = hou.node("/stage").createNode("subnet")
+            ui = Mock()
+            ui.postEventCallback.side_effect = lambda callback: callback()
+            try:
+                with (
+                    patch.object(hou, "isUIAvailable", return_value=True),
+                    patch.object(hou, "ui", ui, create=True),
+                ):
+                    model = {"name": "Lamp", "assetType": "model"}
+                    placed = place_usd(path, parent, asset=model)
+                    opened = import_usd(path, parent)
+                    self.assertEqual(ui.displayMessage.call_count, 2)
+                    scene = place_usd(
+                        path, parent, asset={**model, "assetType": "scene"}
+                    )
+                    self.assertEqual(ui.displayMessage.call_count, 2)
+                text = ui.displayMessage.call_args_list[0].args[0]
+                self.assertIn("Lamp contains 1 light.", text)
+                self.assertEqual(placed.comment(), "Lamp\nContains 1 light")
+                self.assertIn("Contains 1 light", opened.comment())
+                self.assertEqual(scene.comment(), "Lamp")
+                stage = parent.displayNode().stage()
+                lights = [p for p in stage.Traverse() if p.HasAPI(UsdLux.LightAPI)]
+                self.assertEqual(len(lights), 3)
+            finally:
+                parent.destroy()
+
+    @needs_houdini
     def test_missing_file_does_not_create_node(self):
         stage = hou.node("/stage")
         before = len(stage.children())
@@ -2653,7 +2691,7 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(point.attribValue("Cd")[0], 0)
             self.assertEqual(point.attribValue("Cd")[2], 0)
             self.assertAlmostEqual(point.attribValue("Cd")[1], 0.35 + height * 0.65)
-            self.assertAlmostEqual(point.attribValue("Alpha"), 1 - height * 0.55)
+            self.assertEqual(point.attribValue("Alpha"), 1)
         _, empty = placement.proxor_progress_geometry(lines, mesh, 0)
         self.assertTrue(
             all(value == 0 for value in empty.pointFloatAttribValues("Alpha"))
@@ -2665,17 +2703,14 @@ class PlacementTests(unittest.TestCase):
             if point.attribValue("Alpha") > 1e-5
         ]
         self.assertTrue(visible_heights)
-        self.assertLessEqual(max(visible_heights), 2.2)
-        self.assertTrue(
-            any(abs(point.position()[1] - 2.2) < 1e-5 for point in half_mesh.points())
-        )
+        self.assertAlmostEqual(max(visible_heights), 2, places=5)
         self.assertEqual(half_mesh.boundingBox(), mesh.boundingBox())
+        self.assertEqual(set(half_mesh.pointFloatAttribValues("Alpha")), {0, 1})
         for point in half_mesh.points():
-            height = point.position()[1] / 4
-            if height >= 0.55:
-                self.assertAlmostEqual(point.attribValue("Alpha"), 0)
-            elif height <= 0.45:
-                self.assertAlmostEqual(point.attribValue("Alpha"), 1 - height * 0.55)
+            if point.position()[1] < 1.99:
+                self.assertEqual(point.attribValue("Alpha"), 1)
+            elif point.position()[1] > 2.01:
+                self.assertEqual(point.attribValue("Alpha"), 0)
         self.assertEqual(len(half_lines.prims()), 2)
         self.assertEqual(
             sorted(round(point.position()[1], 3) for point in half_lines.points()),

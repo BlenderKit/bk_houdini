@@ -139,6 +139,44 @@ class ImportUsdTests(unittest.TestCase):
                 parent.destroy()
 
     @needs_houdini
+    def test_model_with_lights_is_reported_and_keeps_them(self):
+        from bk_houdini.import_usd import place_usd
+        from pxr import UsdLux
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "lamp.usda")
+            source = Usd.Stage.CreateNew(path)
+            source.SetDefaultPrim(UsdGeom.Xform.Define(source, "/Asset").GetPrim())
+            UsdLux.RectLight.Define(source, "/Asset/Area")
+            source.GetRootLayer().Save()
+            parent = hou.node("/stage").createNode("subnet")
+            ui = Mock()
+            ui.postEventCallback.side_effect = lambda callback: callback()
+            try:
+                with (
+                    patch.object(hou, "isUIAvailable", return_value=True),
+                    patch.object(hou, "ui", ui, create=True),
+                ):
+                    model = {"name": "Lamp", "assetType": "model"}
+                    placed = place_usd(path, parent, asset=model)
+                    opened = import_usd(path, parent)
+                    self.assertEqual(ui.displayMessage.call_count, 2)
+                    scene = place_usd(
+                        path, parent, asset={**model, "assetType": "scene"}
+                    )
+                    self.assertEqual(ui.displayMessage.call_count, 2)
+                text = ui.displayMessage.call_args_list[0].args[0]
+                self.assertIn("Lamp contains 1 light.", text)
+                self.assertEqual(placed.comment(), "Lamp\nContains 1 light")
+                self.assertIn("Contains 1 light", opened.comment())
+                self.assertEqual(scene.comment(), "Lamp")
+                stage = parent.displayNode().stage()
+                lights = [p for p in stage.Traverse() if p.HasAPI(UsdLux.LightAPI)]
+                self.assertEqual(len(lights), 3)
+            finally:
+                parent.destroy()
+
+    @needs_houdini
     def test_missing_file_does_not_create_node(self):
         stage = hou.node("/stage")
         before = len(stage.children())

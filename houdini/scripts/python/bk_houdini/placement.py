@@ -192,7 +192,11 @@ def _clip_below(geometry, height, keep_below=True):
 
 
 def proxor_progress_geometry(lines, mesh, progress=None):
-    """Blender's green hologram gradient/reveal, in Solaris' Y-up frame."""
+    """Blender's green gradient and reveal, in Solaris' Y-up frame.
+
+    The mesh is solid on purpose: partly transparent faces would show every
+    overlap behind them as a patch. Faces are either opaque or not revealed yet.
+    """
     shaded = _colored_geometry(mesh, BLENDKIT_GREEN)
     if mesh.points():
         bounds = mesh.boundingBox()
@@ -205,26 +209,21 @@ def proxor_progress_geometry(lines, mesh, progress=None):
         return _colored_geometry(
             lines, PROXOR_WIRE if progress is None else BLENDKIT_GREEN
         ), shaded
-    amount = 1.0 if progress is None else progress
-    band_low = -0.10 + amount * 1.10
-    band_high = amount * 1.10
     if progress is not None and progress < 1:
-        # Retain transparent faces so the native outline keeps the full silhouette.
-        unrevealed = _clip_below(shaded, bottom + band_high * height, False)
-        shaded = _clip_below(shaded, bottom + band_high * height)
-        band = _clip_below(shaded, bottom + max(0, band_low) * height, False)
-        shaded = _clip_below(shaded, bottom + max(0, band_low) * height)
-        shaded.merge(band)
-        shaded.merge(unrevealed)
-    colors, alphas = [], []
+        # Retain invisible faces so the native outline keeps the full silhouette.
+        hidden = _colored_geometry(mesh, BLENDKIT_GREEN, 0.0)
+        if progress > 0:
+            hidden = _clip_below(hidden, bottom + progress * height, False)
+            shaded = _clip_below(shaded, bottom + progress * height)
+            shaded.merge(hidden)
+        else:
+            shaded = hidden
+    colors = []
     for y in shaded.pointFloatAttribValues("P")[1::3]:
         t = min(1.0, max(0.0, (y - bottom) / height))
         brightness = 0.35 + 0.65 * t
-        s = min(1.0, max(0.0, (t - band_low) / 0.10))
-        alphas.append((1.0 - 0.55 * t) * (1.0 - s * s * (3.0 - 2.0 * s)))
         colors.extend((0.0, brightness, 0.0))
     shaded.setPointFloatAttribValues("Cd", colors)
-    shaded.setPointFloatAttribValues("Alpha", alphas)
     if progress is None:
         return _colored_geometry(lines, PROXOR_WIRE), shaded
     colored_lines = _clip_below(

@@ -2653,7 +2653,7 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(point.attribValue("Cd")[0], 0)
             self.assertEqual(point.attribValue("Cd")[2], 0)
             self.assertAlmostEqual(point.attribValue("Cd")[1], 0.35 + height * 0.65)
-            self.assertAlmostEqual(point.attribValue("Alpha"), 1 - height * 0.55)
+            self.assertEqual(point.attribValue("Alpha"), 1)
         _, empty = placement.proxor_progress_geometry(lines, mesh, 0)
         self.assertTrue(
             all(value == 0 for value in empty.pointFloatAttribValues("Alpha"))
@@ -2665,17 +2665,14 @@ class PlacementTests(unittest.TestCase):
             if point.attribValue("Alpha") > 1e-5
         ]
         self.assertTrue(visible_heights)
-        self.assertLessEqual(max(visible_heights), 2.2)
-        self.assertTrue(
-            any(abs(point.position()[1] - 2.2) < 1e-5 for point in half_mesh.points())
-        )
+        self.assertAlmostEqual(max(visible_heights), 2, places=5)
         self.assertEqual(half_mesh.boundingBox(), mesh.boundingBox())
+        self.assertEqual(set(half_mesh.pointFloatAttribValues("Alpha")), {0, 1})
         for point in half_mesh.points():
-            height = point.position()[1] / 4
-            if height >= 0.55:
-                self.assertAlmostEqual(point.attribValue("Alpha"), 0)
-            elif height <= 0.45:
-                self.assertAlmostEqual(point.attribValue("Alpha"), 1 - height * 0.55)
+            if point.position()[1] < 1.99:
+                self.assertEqual(point.attribValue("Alpha"), 1)
+            elif point.position()[1] > 2.01:
+                self.assertEqual(point.attribValue("Alpha"), 0)
         self.assertEqual(len(half_lines.prims()), 2)
         self.assertEqual(
             sorted(round(point.position()[1], 3) for point in half_lines.points()),
